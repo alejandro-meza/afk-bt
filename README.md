@@ -1,8 +1,18 @@
-<h1 align="center"><img src="docs/images/logo.svg" width="360" alt="afk-bt"></h1>
+<div align="center">
 
-<p align="center"><b>English</b> · <a href="README_es.md">Español</a> · <a href="README_pt-BR.md">Português (Brasil)</a> · <a href="README_de.md">Deutsch</a> · <a href="README_fr.md">Français</a></p>
+<h1><img src="docs/images/logo.svg" width="360" alt="afk-bt"></h1>
 
-Locks your Linux session when your phone moves out of Bluetooth range.
+**Locks your Linux session when your phone moves out of Bluetooth range.**
+
+[![CI](https://github.com/alejandro-meza/afk-bt/actions/workflows/test.yml/badge.svg)](https://github.com/alejandro-meza/afk-bt/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/alejandro-meza/afk-bt)](https://github.com/alejandro-meza/afk-bt/releases/latest)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey)](#install)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+**English** · [Español](README_es.md) · [Português (Brasil)](README_pt-BR.md) · [Deutsch](README_de.md) · [Français](README_fr.md)
+
+</div>
 
 A small systemd service pings your phone over Bluetooth. After several unanswered
 pings in a row it locks every session on the PC. It only locks: it never unlocks, so

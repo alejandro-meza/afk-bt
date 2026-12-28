@@ -1,8 +1,18 @@
-<h1 align="center"><img src="docs/images/logo.svg" width="360" alt="afk-bt"></h1>
+<div align="center">
 
-<p align="center"><a href="README.md">English</a> · <a href="README_es.md">Español</a> · <b>Português (Brasil)</b> · <a href="README_de.md">Deutsch</a> · <a href="README_fr.md">Français</a></p>
+<h1><img src="docs/images/logo.svg" width="360" alt="afk-bt"></h1>
 
-Bloqueia a sua sessão do Linux quando o seu celular sai do alcance do Bluetooth.
+**Bloqueia a sua sessão do Linux quando o seu celular sai do alcance do Bluetooth.**
+
+[![CI](https://github.com/alejandro-meza/afk-bt/actions/workflows/test.yml/badge.svg)](https://github.com/alejandro-meza/afk-bt/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/alejandro-meza/afk-bt)](https://github.com/alejandro-meza/afk-bt/releases/latest)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey)](#instalar)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+[English](README.md) · [Español](README_es.md) · **Português (Brasil)** · [Deutsch](README_de.md) · [Français](README_fr.md)
+
+</div>
 
 Um pequeno serviço do systemd faz ping no celular por Bluetooth. Depois de vários pings
 seguidos sem resposta, ele bloqueia todas as sessões do PC. Ele só bloqueia: nunca

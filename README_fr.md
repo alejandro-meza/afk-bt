@@ -1,8 +1,18 @@
-<h1 align="center"><img src="docs/images/logo.svg" width="360" alt="afk-bt"></h1>
+<div align="center">
 
-<p align="center"><a href="README.md">English</a> · <a href="README_es.md">Español</a> · <a href="README_pt-BR.md">Português (Brasil)</a> · <a href="README_de.md">Deutsch</a> · <b>Français</b></p>
+<h1><img src="docs/images/logo.svg" width="360" alt="afk-bt"></h1>
 
-Verrouille votre session Linux quand votre téléphone sort de la portée du Bluetooth.
+**Verrouille votre session Linux quand votre téléphone sort de la portée du Bluetooth.**
+
+[![CI](https://github.com/alejandro-meza/afk-bt/actions/workflows/test.yml/badge.svg)](https://github.com/alejandro-meza/afk-bt/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/alejandro-meza/afk-bt)](https://github.com/alejandro-meza/afk-bt/releases/latest)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey)](#installer)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+[English](README.md) · [Español](README_es.md) · [Português (Brasil)](README_pt-BR.md) · [Deutsch](README_de.md) · **Français**
+
+</div>
 
 Un petit service systemd envoie des pings à votre téléphone par Bluetooth. Après
 plusieurs pings consécutifs sans réponse, il verrouille toutes les sessions du PC. Il ne
