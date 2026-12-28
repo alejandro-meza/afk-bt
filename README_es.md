@@ -35,7 +35,7 @@ afk setup
 ```
 
 `afk setup` lista los dispositivos emparejados, prueba el que elijas, arranca el
-servicio y crea el atajo Super+Shift+B en GNOME. Corrélo con tu usuario de escritorio;
+servicio y crea el atajo Super+Shift+B en GNOME. Correlo con tu usuario de escritorio;
 llama a `sudo` cuando hace falta.
 
 ## Usar
