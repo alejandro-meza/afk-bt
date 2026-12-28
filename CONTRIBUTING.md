@@ -41,7 +41,9 @@ Set `AFK_PYTHON` to try another Python with prompt_toolkit 3.0.28 or newer.
 - `README.md` and its translations (`README_es.md`, `README_pt-BR.md`, `README_de.md`, `README_fr.md`) say
   the same: change them together. The guides in
   `docs/` are in English only.
-- The `Private :: Do Not Upload` classifier blocks PyPI: remove it only when publishing there.
+- A `v*` tag publishes the Python package on PyPI through `.github/workflows/release.yml`; running that
+  workflow by hand only uploads a `.devN` rehearsal to TestPyPI. The Debian package is built with
+  `scripts/build-deb` and attached to the GitHub release by hand.
 
 ## Design rules
 

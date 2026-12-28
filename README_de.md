@@ -32,7 +32,7 @@ beiden Wege, nicht beide.
 und führe in dem Ordner, in dem sie liegt, Folgendes aus:
 
 ```bash
-sudo apt install ./afk-bt_0.4.1_all.deb
+sudo apt install ./afk-bt_0.4.2_all.deb
 afk setup
 ```
 
@@ -40,7 +40,7 @@ afk setup
 `l2ping` und `bluetoothctl` sowie `notify-send`.
 
 ```bash
-uv tool install git+https://github.com/alejandro-meza/afk-bt
+uv tool install afk-bt
 afk setup
 ```
 

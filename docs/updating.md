@@ -38,7 +38,8 @@ SHA-256 of a downloaded package with the ones GitHub publishes, and checks its n
 version. That detects a damaged or replaced download. It does not protect you from
 someone who controls the GitHub account, because the packages are not signed. For a
 file you supply, it checks only the name, architecture and version. With uv, it
-installs the tag of the release and relies on uv and git for the download.
+installs the tag of the release from GitHub, also when the first copy came from PyPI,
+and relies on uv and git for the download.
 
 **What is installed.** With a package, `afk update` asks for the password once and, already
 as root, copies the file to a temporary folder that only root can change, compares the
