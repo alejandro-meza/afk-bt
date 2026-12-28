@@ -40,6 +40,14 @@ someone who controls the GitHub account, because the packages are not signed. Fo
 file you supply, it checks only the name, architecture and version. With uv, it
 installs the tag of the release and relies on uv and git for the download.
 
+**What is installed.** With a package, `afk update` asks for the password once and, already
+as root, copies the file to a temporary folder that only root can change, compares the
+SHA-256 of that copy with the one of the file that it checked, and gives that copy to apt.
+If the file changed in between, nothing is installed. The temporary folder is removed
+afterwards. This holds for a downloaded package and for a file you supply. The copy that
+your user checks, and the packages kept in `~/.cache/afk-bt/packages/`, can be read by
+your user only.
+
 These updates keep `/etc/default/afk-bt`, `/etc/afk-bt/settings` and lock history.
 An update restarts a running lock service, which locks again once the phone answers
 it, and starts one that had failed. If the lock is off, it stays off. `afk update`

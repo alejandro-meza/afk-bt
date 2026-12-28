@@ -5,7 +5,9 @@ import importlib.util
 import json
 import os
 import pty
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -446,9 +448,16 @@ class PackageUpdateTest(UpdateTest):
         self.assertEqual((self.fake / "installed.deb").read_bytes(), package())
         self.assertEqual(self.read("installed.mode"), "644\n")
         calls = self.read("calls")
-        self.assertRegex(calls, r"(?m)^sudo apt-get install --yes --no-remove /\S+/afk-bt\.deb$")
-        installed = calls.split("sudo apt-get")[1].split("--no-remove ")[1].splitlines()[0]
-        self.assertFalse(Path(installed).parent.exists())
+        digest = hashlib.sha256(package()).hexdigest()
+        asked = re.search(rf"(?m)^ afk-bt-install {digest} (/\S+/afk-bt\.deb) --yes --no-remove$", calls)
+        self.assertIsNotNone(asked, calls)
+        self.assertEqual(calls.count("sudo /bin/sh -c "), 1)
+        installed = re.search(r"(?m)^apt-get install --yes --no-remove (/\S+/afk-bt\.deb)$", calls)
+        self.assertIsNotNone(installed, calls)
+        # Root installs its own copy, and both are gone afterwards.
+        self.assertNotEqual(installed[1], asked[1])
+        self.assertFalse(Path(installed[1]).parent.exists())
+        self.assertFalse(Path(asked[1]).parent.exists())
         self.assertLess(calls.index("dpkg-deb --field"), calls.index("sudo"))
         self.assertEqual([path for path, _ in self.requests], [LATEST, ASSET])
         self.assertEqual(self.requests[1][1]["Accept"], "application/octet-stream")
@@ -479,6 +488,49 @@ class PackageUpdateTest(UpdateTest):
         self.publish()
         self.assert_refused(self.update(self.afk), "--yes")
 
+    def test_package_changed_while_sudo_asks_is_not_installed(self):
+        other = package("0.5.0").replace(b"Package: afk-bt", b"Package: afk-bt\nX-Changed: yes")
+        self.assertIn(b"X-Changed", other)
+        # The password prompt: the file that afk left is replaced before root reads it.
+        swap = '''copy=
+for argument; do case $argument in */afk-bt.deb) copy=$argument ;; esac; done
+stat -c %a "$copy" "${copy%/*}" > "$FAKE/user-modes"
+rm -f -- "$copy"
+cp -- "$FAKE/other.deb" "$copy"
+exec "$@"'''
+        for source in ("release", "file"):
+            with self.subTest(source):
+                self.install_package()
+                (self.fake / "installed.deb").unlink(missing_ok=True)
+                self.write("calls", "")
+                (self.fake / "other.deb").write_bytes(other)
+                self.add_command("sudo", swap)
+                if source == "release":
+                    self.publish()
+                    result = self.update(self.afk, "--yes")
+                else:
+                    result = self.update(self.afk, str(self.put_package()), "--yes")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("Nothing changed: the package is not the one that was checked.", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual((self.root / "usr/share/afk-bt/version").read_text(), "0.4.0\n")
+                self.assertFalse((self.fake / "installed.deb").exists())
+                self.assertNotRegex(self.read("calls"), r"(?m)^apt-get install --")
+                self.assertEqual(self.read("user-modes"), "600\n700\n")
+                self.assertFalse(self.packages.exists())
+                copies = re.findall(r"(/\S+)/afk-bt\.deb", self.read("calls"))
+                self.assertTrue(copies)
+                self.assertFalse(any(Path(copy).exists() for copy in copies))
+
+    def test_kept_packages_are_private(self):
+        self.packages.mkdir(parents=True)
+        self.packages.chmod(0o755)
+        self.publish()
+        result = self.update(self.afk, "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        kept = self.packages / "afk-bt_0.5.0_all.deb"
+        self.assertEqual((stat.S_IMODE(self.packages.stat().st_mode), stat.S_IMODE(kept.stat().st_mode)), (0o700, 0o600))
+
     def test_refused_password_changes_nothing(self):
         self.publish()
         self.add_command("sudo", "exit 1")
@@ -505,7 +557,7 @@ class PackageUpdateTest(UpdateTest):
 
     def test_interrupted_installer_is_not_confirmed_even_with_the_previous_version(self):
         self.publish()
-        for status, shown in ((130, 130), ("trap - INT; kill -INT $$", -2)):
+        for status, shown in ((130, 130), ("trap - INT; kill -INT $$", 130)):
             with self.subTest(status):
                 self.install_package()
                 self.write("fail-apt", f"{status}\n" if status == 130 else "0\n")
@@ -520,7 +572,7 @@ class PackageUpdateTest(UpdateTest):
 
     def test_installer_that_fails_after_changing_the_version_is_not_confirmed(self):
         self.publish()
-        for end, status in (("exit 100", 100), ("trap - INT; kill -INT $$; exit 9", -2)):
+        for end, status in (("exit 100", 100), ("trap - INT; kill -INT $$; exit 9", 130)):
             with self.subTest(end):
                 self.install_package()
                 self.write("after-install", end + "\n")
@@ -580,7 +632,7 @@ class PackageUpdateTest(UpdateTest):
         self.assertIn("0.4.0 → 0.5.0", result.stdout)
         self.assertEqual((self.root / "usr/share/afk-bt/version").read_text(), "0.5.0\n")
         self.assertEqual(self.requests, [])
-        self.assertRegex(self.read("calls"), r"(?m)^sudo apt-get install --yes --no-remove "
+        self.assertRegex(self.read("calls"), r"(?m)^apt-get install --yes --no-remove "
                                              r"--no-install-recommends -o Dir::Etc::SourceList=/dev/null "
                                              r"-o Dir::Etc::SourceParts=/dev/null -o Dir::Cache::pkgcache= "
                                              r"-o Dir::Cache::srcpkgcache= /\S+/afk-bt\.deb$")
@@ -608,7 +660,7 @@ class PackageUpdateTest(UpdateTest):
         self.assert_refused(self.update(self.afk, path, "--yes"), "older.*--allow-downgrade", "0.5.0")
         result = self.update(self.afk, path, "--yes", "--allow-downgrade")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertRegex(self.read("calls"), r"(?m)^sudo apt-get install .*--allow-downgrades /")
+        self.assertRegex(self.read("calls"), r"(?m)^apt-get install .*--allow-downgrades /")
 
     def test_versions_without_the_update_command_are_left_to_apt(self):
         path = self.put_package("old version.deb", package("0.3.0"))

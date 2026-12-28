@@ -49,6 +49,28 @@ FILE_ONLY = ("--no-install-recommends", "-o", "Dir::Etc::SourceList=/dev/null", 
              "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=")
 
 
+CHANGED = 96  # the file is not the one that was checked
+# Runs as root: $1 is the SHA-256 that was checked, $2 the file and the rest goes to apt-get install.
+# It installs its own copy, which only root can change, and only if it still has that SHA-256.
+INSTALL_AS_ROOT = f"""set -eu
+digest=$1 source=$2
+shift 2
+umask 022
+directory=$(mktemp -d)
+trap 'rm -rf -- "$directory"' EXIT
+# Ctrl+C is for apt: go on, to report how it ended and to clean.
+trap : INT
+trap 'exit 143' TERM HUP
+copy=$directory/afk-bt.deb
+head -c {MAX_PACKAGE + 1} -- "$source" > "$copy"
+# apt reads it as another user.
+chmod 755 "$directory"
+chmod 644 "$copy"
+[ "$(sha256sum < "$copy" | cut -d' ' -f1)" = "$digest" ] || exit {CHANGED}
+apt-get install "$@" "$copy"
+"""
+
+
 class UpdateError(Exception):
     pass
 
@@ -424,6 +446,8 @@ def keep_package(data, version, previous):
     """Keep this package for the next update, and the previous one to go back to it."""
     directory = cache_directory() / "packages"
     try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.chmod(0o700)
         write_file(directory / package_name(version), data)
         for path in directory.glob("afk-bt_*_all.deb"):
             if path.name not in (package_name(version), package_name(previous)):
@@ -451,11 +475,10 @@ def update_package(program, installed, release, options):
     else:
         data = read_package(options.file)
     with tempfile.TemporaryDirectory(prefix="afk-bt-") as directory:
+        # Nobody else reads this copy: root makes its own.
         path = Path(directory) / "afk-bt.deb"
-        path.write_bytes(data)
-        # apt reads it as another user.
-        path.parent.chmod(0o755)
-        path.chmod(0o644)
+        with open(path, "wb", opener=lambda name, flags: os.open(name, flags | os.O_EXCL, 0o600)) as output:
+            output.write(data)
         version = package_version(path)
         if release is not None and version != release["version"]:
             raise UpdateError(f"The package is version {version}, not {release['version']}.")
@@ -482,9 +505,12 @@ def update_package(program, installed, release, options):
             back = (f"afk update {package_name(installed)}{'' if older else ' --allow-downgrade'}, with the file "
                     f"from https://github.com/{REPOSITORY}/releases/tag/v{installed}")
         options.started = PACKAGE, back
-        status = run_attached("sudo", "apt-get", "install", "--yes", "--no-remove",
+        status = run_attached("sudo", "/bin/sh", "-c", INSTALL_AS_ROOT, "afk-bt-install",
+                              hashlib.sha256(data).hexdigest(), path, "--yes", "--no-remove",
                               *(FILE_ONLY if release is None else []),
-                              *(["--allow-downgrades"] if older else []), path)
+                              *(["--allow-downgrades"] if older else []))
+    if status == CHANGED and version_in(PACKAGE) == installed:
+        raise UpdateError("Nothing changed: the package is not the one that was checked.")
     if status == 1 and version_in(PACKAGE) == installed:
         raise UpdateError("Nothing changed: sudo did not give permission.")
     if status != 0 and release is None and version_in(PACKAGE) == installed:
