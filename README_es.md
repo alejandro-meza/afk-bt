@@ -1,6 +1,6 @@
 <h1 align="center"><img src="docs/images/logo.svg" width="360" alt="afk-bt"></h1>
 
-<p align="center"><a href="README.md">English</a> · Español</p>
+<p align="center"><a href="README.md">English</a> · <b>Español</b> · <a href="README_pt-BR.md">Português (Brasil)</a> · <a href="README_de.md">Deutsch</a> · <a href="README_fr.md">Français</a></p>
 
 Bloquea tu sesión de Linux cuando tu celular sale del alcance del Bluetooth.
 

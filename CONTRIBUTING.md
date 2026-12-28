@@ -37,8 +37,9 @@ Set `AFK_PYTHON` to try another Python with prompt_toolkit 3.0.28 or newer.
   Python package installs under `/usr/local`. Both use the same `.in` templates.
 - `/etc/default/afk-bt` is written by `afk setup`, not shipped as a conffile.
 - For a release, set the version in `pyproject.toml`, `debian/changelog`, `share/afk-bt/version` and the
-  package name in `README.md` and `README_es.md`; a test compares them.
-- `README.md` and `README_es.md` say the same in two languages: change them together. The guides in
+  package name in every `README*.md`; a test compares them.
+- `README.md` and its translations (`README_es.md`, `README_pt-BR.md`, `README_de.md`, `README_fr.md`) say
+  the same: change them together. The guides in
   `docs/` are in English only.
 - The `Private :: Do Not Upload` classifier blocks PyPI: remove it only when publishing there.
 

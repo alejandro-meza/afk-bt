@@ -1,6 +1,6 @@
 <h1 align="center"><img src="docs/images/logo.svg" width="360" alt="afk-bt"></h1>
 
-<p align="center">English · <a href="README_es.md">Español</a></p>
+<p align="center"><b>English</b> · <a href="README_es.md">Español</a> · <a href="README_pt-BR.md">Português (Brasil)</a> · <a href="README_de.md">Deutsch</a> · <a href="README_fr.md">Français</a></p>
 
 Locks your Linux session when your phone moves out of Bluetooth range.
 

@@ -2568,7 +2568,7 @@ class MetadataTest(unittest.TestCase):
         debian = re.match(r"afk-bt \((.+)\)", (REPO / "debian/changelog").read_text())
         self.assertEqual(project[1], debian[1])
         self.assertEqual((REPO / "share/afk-bt/version").read_text(), project[1] + "\n")
-        for readme in ("README.md", "README_es.md"):
+        for readme in ("README.md", "README_es.md", "README_pt-BR.md", "README_de.md", "README_fr.md"):
             self.assertIn(f"afk-bt_{project[1]}_all.deb", (REPO / readme).read_text())
 
     def test_each_changelog_entry_is_dated_after_the_previous_one(self):
