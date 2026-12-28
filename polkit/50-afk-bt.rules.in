@@ -1,0 +1,15 @@
+// Let administrators control only this unit and run the installed settings helper.
+polkit.addRule(function(action, subject) {
+  if (!subject.isInGroup("sudo") && !subject.isInGroup("wheel")) {
+    return;
+  }
+  if (action.id == "org.freedesktop.systemd1.manage-units" &&
+      action.lookup("unit") == "afk-bt.service" &&
+      ["start", "stop", "restart"].indexOf(action.lookup("verb")) >= 0) {
+    return polkit.Result.YES;
+  }
+  if (action.id == "org.freedesktop.policykit.exec" &&
+      action.lookup("program") == "@PREFIX@/share/afk-bt/set-config") {
+    return polkit.Result.YES;
+  }
+});

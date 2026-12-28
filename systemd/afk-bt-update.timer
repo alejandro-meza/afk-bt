@@ -1,0 +1,10 @@
+[Unit]
+Description=Look for a new version of afk-bt once a day
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

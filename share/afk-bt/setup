@@ -1,0 +1,389 @@
+#!/bin/bash
+# "afk setup": configure afk-bt for the current desktop user. It calls sudo for
+# the system part.
+#
+# In a checkout or the Python package it also installs the files, as root-owned
+# copies under /usr/local. Once installed, it only configures.
+set -euo pipefail
+export LC_ALL=C
+
+SELF=$(readlink -f "$0")
+BASE_DIR=$(dirname "$(dirname "$(dirname "$SELF")")")
+SHARE_DIR=${SELF%/*}
+EXAMPLE=$SHARE_DIR/afk-bt.conf.example
+MAC_PATTERN='^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$'
+MAC_ASSIGNMENT='^[[:blank:]]*(export[[:blank:]]+)?BT_MAC='
+ROOT=${AFK_ROOT:-}   # only the tests set it
+# shellcheck source=/dev/null
+. "$SHARE_DIR/bluetooth.sh"
+
+if [ -e "$BASE_DIR/systemd/afk-bt.service.in" ]; then MODE=source PREFIX=/usr/local
+elif [ "$BASE_DIR" = "$ROOT/usr" ]; then MODE=package PREFIX=/usr
+else MODE=local PREFIX=/usr/local; fi
+
+usage() {
+  cat <<'USAGE'
+Usage: afk setup [--choose | --mac AA:BB:CC:DD:EE:FF] [--no-shortcut]
+       afk setup --remove [--purge]
+
+  --mac          address of the phone; without it, keep the configured
+                 phone or choose one from the list of paired devices
+  --choose       choose a paired phone or type its address, even if one is set
+  --no-shortcut  do not create the Super+Shift+B GNOME shortcut
+  --remove       remove what this command installed; keep the configuration
+  --purge        with --remove, delete the configuration and lock history too
+USAGE
+}
+
+fail() { echo "$1" >&2; exit 1; }
+cancel_choice() {
+  [ "$choose" = yes ] || exit 1
+  echo "No phone chosen" >&2
+  exit 125
+}
+
+# --- System part, runs as root ---
+
+install_template() {
+  if cmp -s "$2" <(sed "s#@PREFIX@#$PREFIX#g" "$1"); then chmod 644 "$2"; return; fi
+  install -d "$(dirname "$2")"
+  sed "s#@PREFIX@#$PREFIX#g" "$1" > "$2"
+  chmod 644 "$2"
+}
+
+# A unit in /usr/local takes precedence over the packaged one in /usr/lib.
+remove_local_system_files() {
+  local prefix=$ROOT/usr/local
+  if [ -e "$prefix/lib/systemd/system/afk-bt.service" ]; then systemctl disable afk-bt.service; fi
+  rm -vf "$prefix/lib/systemd/system/afk-bt.service" \
+    "$prefix/lib/systemd/user/afk-bt-notify.service" \
+    "$prefix/sbin/afk-bt" "$prefix/bin/afk" \
+    "$prefix/share/afk-bt/setup" "$prefix/share/afk-bt/afk-bt.conf.example" \
+    "$prefix/share/afk-bt/logo.txt" \
+    "$prefix/share/applications/afk-bt.desktop" \
+    "$ROOT/etc/polkit-1/rules.d/50-afk-bt.rules" \
+    "$prefix/share/afk-bt/bluetooth.sh" "$prefix/share/afk-bt/settings.sh" \
+    "$prefix/share/afk-bt/history.sh" "$prefix/share/afk-bt/history.py" "$prefix/share/afk-bt/notice.py" "$prefix/share/afk-bt/version" \
+    "$prefix/share/afk-bt/.setup-in-progress" \
+    "$prefix/share/afk-bt/set-config" "$prefix/share/afk-bt/update.py" "$prefix/share/afk-bt/skill.py" \
+    "$prefix/lib/systemd/user/afk-bt-update.service" "$prefix/lib/systemd/user/afk-bt-update.timer"
+  rm -rf -- "$prefix/share/afk-bt/menu" "$prefix/share/afk-bt/menu.new" "$prefix/share/afk-bt/locales" "$prefix/share/afk-bt/logo" "$prefix/share/afk-bt/skill"
+}
+
+install_local_system_files() {
+  local prefix=$ROOT$PREFIX directory file
+  install -D -m 644 "$SHARE_DIR/bluetooth.sh" "$prefix/share/afk-bt/bluetooth.sh"
+  install -D -m 644 "$SHARE_DIR/settings.sh" "$prefix/share/afk-bt/settings.sh"
+  install -D -m 644 "$SHARE_DIR/history.sh" "$prefix/share/afk-bt/history.sh"
+  install -D -m 644 "$SHARE_DIR/history.py" "$prefix/share/afk-bt/history.py"
+  install -D -m 644 "$SHARE_DIR/notice.py" "$prefix/share/afk-bt/notice.py"
+  install -D -m 644 "$SHARE_DIR/update.py" "$prefix/share/afk-bt/update.py"
+  install -D -m 644 "$SHARE_DIR/skill.py" "$prefix/share/afk-bt/skill.py"
+  install -D -m 644 "$SHARE_DIR/skill/afk-bt/SKILL.md" "$prefix/share/afk-bt/skill/afk-bt/SKILL.md"
+  install -D -m 755 "$SHARE_DIR/set-config" "$prefix/share/afk-bt/set-config"
+  # An interruption leaves the previous menu whole, not a mix of both.
+  rm -rf -- "$prefix/share/afk-bt/menu.new"
+  for directory in menu.new locales logo; do
+    install -d "$prefix/share/afk-bt/$directory"
+  done
+  install -m 644 "$SHARE_DIR"/menu/*.py "$prefix/share/afk-bt/menu.new/"
+  for file in "$SHARE_DIR"/locales/*.json "$SHARE_DIR"/logo/{logo.sh,logo.txt,README.md}; do
+    install -m 644 "$file" "$prefix/share/afk-bt/${file#"$SHARE_DIR"/}"
+  done
+  rm -rf -- "$prefix/share/afk-bt/menu"
+  mv -T -- "$prefix/share/afk-bt/menu.new" "$prefix/share/afk-bt/menu"
+  install -D -m 755 "$BASE_DIR/sbin/afk-bt" "$prefix/sbin/afk-bt"
+  install -D -m 755 "$BASE_DIR/bin/afk" "$prefix/bin/afk"
+  rm -f -- "$prefix/share/afk-bt/logo.txt"
+  install -D -m 755 "$SELF" "$prefix/share/afk-bt/setup"
+  install -D -m 644 "$EXAMPLE" "$prefix/share/afk-bt/afk-bt.conf.example"
+  install_template "$BASE_DIR/polkit/50-afk-bt.rules.in" "$ROOT/etc/polkit-1/rules.d/50-afk-bt.rules"
+  install_template "$BASE_DIR/systemd/afk-bt.service.in" "$prefix/lib/systemd/system/afk-bt.service"
+  install_template "$BASE_DIR/systemd/afk-bt-notify.service.in" "$prefix/lib/systemd/user/afk-bt-notify.service"
+  install_template "$BASE_DIR/systemd/afk-bt-update.service.in" "$prefix/lib/systemd/user/afk-bt-update.service"
+  install_template "$BASE_DIR/systemd/afk-bt-update.timer" "$prefix/lib/systemd/user/afk-bt-update.timer"
+  install_template "$BASE_DIR/desktop/afk-bt.desktop.in" "$prefix/share/applications/afk-bt.desktop"
+}
+
+write_config() (
+  local mac=$1 config=$ROOT/etc/default/afk-bt original candidate loaded
+  if [ -e "$config" ]; then config=$(readlink -f -- "$config"); fi
+  original=$config
+  if [ ! -e "$original" ]; then original=$EXAMPLE; fi
+  if [ ! -d "${config%/*}" ]; then install -d "${config%/*}"; fi
+  candidate=$(mktemp "${config%/*}/.afk-bt.XXXXXXXX")
+  trap 'rm -f -- "$candidate"' EXIT
+  if grep -Eq "$MAC_ASSIGNMENT" "$original"; then
+    # Replace only the value: the line can hold a comment or another setting.
+    sed -E "s/($MAC_ASSIGNMENT)[^[:space:];]*/\1$mac/" "$original" > "$candidate"
+  else
+    cat -- "$original" > "$candidate"
+    if [ -n "$(tail -c 1 "$candidate")" ]; then echo >> "$candidate"; fi
+    echo "BT_MAC=$mac" >> "$candidate"
+  fi
+  if ! loaded=$(timeout -s KILL 2 env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /bin/bash -uc '
+    SHARE_DIR=$1 CONF=$2 LOAD_DEFAULTS=yes
+    shift 2
+    . "$SHARE_DIR/settings.sh" >/dev/null
+    status=$?
+    if [[ $status == 2 ]]; then /bin/bash -O extglob -n "$CONF" || exit 1; fi
+    # Keep trailing newlines in the address visible to command substitution.
+    printf "%s." "${BT_MAC:-}"
+  ' afk "$SHARE_DIR" "$candidate" </dev/null 2>/dev/null) || [ "${loaded^^}" != "${mac^^}." ]; then
+    fail "Could not set the phone safely. Edit /etc/default/afk-bt by hand."
+  fi
+  if [ "$original" = "$config" ]; then
+    chown --reference="$original" -- "$candidate"
+    chmod --reference="$original" -- "$candidate"
+  else
+    chmod 644 "$candidate"
+  fi
+  mv -fT -- "$candidate" "$config"
+)
+
+configured_phone() {
+  local value expression="s/[[:blank:]]+#.*$//; s/[[:blank:]]+$//; s/$MAC_ASSIGNMENT//p"
+  if [ "${1:-}" = mark ]; then
+    expression="s/${MAC_ASSIGNMENT}([^[:space:];]*).*/\2/p"
+  fi
+  value=$(sed -nE "$expression" "$ROOT/etc/default/afk-bt" 2>/dev/null |
+    tail -n 1) || return 1
+  case "$value" in \"*\"|\'*\') value=${value:1:-1} ;; esac
+  [[ $value =~ $MAC_PATTERN ]] || return 1
+  printf '%s\n' "$value"
+}
+
+system_install() {
+  local mac=$1 quiet=${2:-no} output group=root mode=00700  # five digits, or GNU install keeps an existing setgid bit
+  local unit=afk-bt.service action="" owed=update
+  local local_share=$ROOT/usr/local/share/afk-bt
+  local incomplete=$local_share/.setup-in-progress
+  if [ -n "$mac" ]; then
+    [[ $mac =~ $MAC_PATTERN ]] || fail "Invalid Bluetooth address: $mac"
+    echo "Testing l2ping against the phone"
+    if ! output=$(ping_phone -c 3 -t 3 "$mac"); then
+      if [ "$quiet" = no ]; then printf '%s\n' "$output"; fi
+      fail "The phone does not answer: check that it is near and its Bluetooth is on. Nothing was changed."
+    fi
+    if [ "$quiet" = no ]; then printf '%s\n' "$output"; fi
+  elif ! configured_phone >/dev/null; then
+    fail "No phone configured: pass --mac"
+  fi
+  if [[ $MODE == local && -e $incomplete ]]; then
+    fail "A previous setup did not finish. Run it again from where you installed afk-bt: 'afk setup' from uv, or 'bin/afk setup' in the checkout."
+  fi
+  # A first installation, another phone or a setup that was interrupted before its start
+  # owe a start. An ordinary update preserves OFF.
+  if [[ -n $mac || ( $MODE == source && ! -e $ROOT/usr/local/lib/systemd/system/$unit ) ]] ||
+     { [[ $MODE == source && -e $incomplete ]] && ! grep -qx update "$incomplete" 2>/dev/null; }; then
+    owed=start
+  fi
+  case "$MODE" in
+    source)
+      install -d "$local_share"
+      printf '%s\n' "$owed" > "$incomplete"
+      install_local_system_files ;;
+    package) remove_local_system_files ;;
+  esac
+  if [ -n "$mac" ]; then write_config "$mac"; fi
+  if getent group sudo >/dev/null; then group=sudo mode=2750
+  elif getent group wheel >/dev/null; then group=wheel mode=2750; fi
+  install -d -o root -g "$group" -m "$mode" "$ROOT/var/lib/afk-bt"
+  systemctl daemon-reload
+  systemctl enable "$unit"
+  if [[ $MODE == source ]]; then
+    install -D -m 644 "$SHARE_DIR/version" "$local_share/version"
+  fi
+  # Decided after copying: a service that started meanwhile runs a mix of both versions.
+  if [[ $owed == start ]] || systemctl is-failed --quiet "$unit" ||
+     [[ $(systemctl show -p ActiveState,SubState "$unit" 2>/dev/null) == *ActiveState=activating* ]]; then
+    action=restart
+  elif systemctl is-active --quiet "$unit"; then
+    action=try-restart
+  fi
+  if [[ -n $action ]]; then systemctl "$action" "$unit"; fi
+  if [[ $MODE == source ]]; then rm -f -- "$incomplete"; fi
+}
+
+system_remove() {
+  if [ -e "$ROOT/usr/lib/systemd/system/afk-bt.service" ]; then
+    fail "The Debian package is installed: run '/usr/bin/afk setup --remove' to remove the shortcut"
+  fi
+  systemctl disable --now afk-bt.service || true
+  remove_local_system_files
+  if [ "$1" = yes ]; then
+    rm -vf "$ROOT/etc/default/afk-bt"
+    rm -vrf "$ROOT/etc/afk-bt" "$ROOT/var/lib/afk-bt"
+  else echo "Keeping the configuration and lock history (use --purge to remove them)"; fi
+  systemctl daemon-reload
+}
+
+# --- User part ---
+
+require_bluetooth() {
+  case $(bluetooth_state) in
+    off) fail "Turn Bluetooth on before choosing or testing the phone" ;;
+    no-adapter) fail "No Bluetooth adapter" ;;
+    no-service) fail "Bluetooth service does not answer" ;;
+  esac
+}
+
+choose_phone() {
+  local output devices line index address label current=${1:-}
+  output=$(timeout -k 1 5 bluetoothctl devices Paired 2>/dev/null) ||
+    fail "Could not list paired devices: the Bluetooth query failed"
+  mapfile -t devices < <(grep '^Device ' <<< "$output")
+  [ "$choose" = yes ] || [ "${#devices[@]}" -gt 0 ] || fail "No paired devices: pair the phone first"
+  [ -t 0 ] || fail "No phone configured: pass --mac"
+  echo "Paired devices:"
+  for index in "${!devices[@]}"; do
+    line=${devices[index]#Device }
+    address=${line%% *}
+    label=${line#* }
+    if [ "$choose" = yes ]; then
+      label=$(sed -E 's/([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}/[address omitted]/g; s/[[:cntrl:]]//g' <<< "$label")
+      if [[ ${address^^} == "${current^^}" ]]; then label+=" (current)"; fi
+      echo "  $((index + 1))) $label"
+    else
+      echo "  $((index + 1))) $label ($address)"
+    fi
+  done
+  if [ "$choose" = yes ]; then echo "  A) Type an address"; fi
+  read -r -p "Which one is your phone? " index || cancel_choice
+  if [[ $choose == yes && ( $index == A || $index == a ) ]]; then
+    if ! read -rs -p "Bluetooth address: " mac; then echo; cancel_choice; fi
+    echo
+  elif [[ $index =~ ^[1-9][0-9]{0,8}$ ]] && [ "$index" -le "${#devices[@]}" ]; then
+    line=${devices[index - 1]#Device }
+    mac=${line%% *}
+  else
+    fail "Not a valid choice"
+  fi
+  [[ $mac =~ $MAC_PATTERN ]] || fail "Invalid Bluetooth address"
+}
+
+KEYS=org.gnome.settings-daemon.plugins.media-keys
+KEY_PATH=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/afk-bt/
+
+install_shortcut() {
+  local current
+  if ! current=$(gsettings get "$KEYS" custom-keybindings 2>/dev/null); then
+    echo "GNOME settings are not available: shortcut skipped"; return
+  fi
+  gsettings set "$KEYS.custom-keybinding:$KEY_PATH" name 'AFK (toggle)'
+  gsettings set "$KEYS.custom-keybinding:$KEY_PATH" command "$PREFIX/bin/afk toggle"
+  # Keep the key combination if the shortcut exists: the user may have changed it.
+  [[ $current != *"'$KEY_PATH'"* ]] || return 0
+  gsettings set "$KEYS.custom-keybinding:$KEY_PATH" binding '<Shift><Super>b'
+  if [[ $current == *"[]" ]]; then current="['$KEY_PATH']"
+  else current="${current%]}, '$KEY_PATH']"; fi
+  gsettings set "$KEYS" custom-keybindings "$current"
+}
+
+remove_shortcut() {
+  local current entry="'$KEY_PATH'"
+  current=$(gsettings get "$KEYS" custom-keybindings 2>/dev/null) || return 0
+  [[ $current == *"$entry"* ]] || return 0
+  current=${current/"$entry, "/}
+  current=${current/", $entry"/}
+  current=${current/"$entry"/}
+  gsettings set "$KEYS" custom-keybindings "$current"
+  gsettings reset-recursively "$KEYS.custom-keybinding:$KEY_PATH"
+}
+
+run_install() {
+  local current="" system_command=--system-install status=0
+  if [ "$MODE" != package ] && [ -e "$ROOT/usr/lib/systemd/system/afk-bt.service" ]; then
+    fail "The Debian package is installed: run '/usr/bin/afk setup', or remove the package first"
+  fi
+  if [ "$choose" = yes ]; then
+    current=$(configured_phone mark) || current=""
+    require_bluetooth
+    choose_phone "$current"
+    require_bluetooth
+    system_command=--system-install-quiet
+  elif [ -n "$mac" ]; then
+    require_bluetooth
+  elif ! configured_phone >/dev/null; then
+    require_bluetooth
+    choose_phone
+    require_bluetooth
+  fi
+
+  sudo env AFK_ROOT="$ROOT" bash "$SELF" "$system_command" "$mac" || status=$?
+  if [ "$status" -eq 1 ] && [ "$choose" = yes ]; then
+    return 125
+  fi
+  [ "$status" -eq 0 ] || return "$status"
+
+  systemctl --user daemon-reload || true
+  if [ "$MODE" != package ]; then systemctl --user enable afk-bt-notify.service || true; fi
+  systemctl --user restart afk-bt-notify.service ||
+    echo "The notifier will start with your next desktop session"
+  if [ "$MODE" != package ]; then systemctl --user enable afk-bt-update.timer || true; fi
+  systemctl --user restart afk-bt-update.timer || true
+  if [ "$shortcut" = yes ]; then install_shortcut; fi
+  echo "Ready. State: $("$ROOT$PREFIX/bin/afk" status)"
+}
+
+run_remove() {
+  if [ "$MODE" = package ]; then
+    remove_shortcut
+    echo "Shortcut removed. To remove the rest: sudo apt $([ "$purge" = yes ] && echo purge || echo remove) afk-bt"
+    echo "Agent skills in your home are kept. Remove them with: afk skill remove"
+    return
+  fi
+  sudo env AFK_ROOT="$ROOT" bash "$SELF" --system-remove "$purge"
+  # The unit file is gone, but the loaded notifier can still be stopped.
+  systemctl --user stop afk-bt-notify.service || true
+  systemctl --user disable afk-bt-notify.service || true
+  systemctl --user stop afk-bt-update.timer || true
+  systemctl --user disable afk-bt-update.timer || true
+  remove_shortcut
+  systemctl --user daemon-reload || true
+  echo "Agent skills in your home are kept. Remove them with: afk skill remove"
+}
+
+case "${1:-}" in
+  --system-install|--system-install-quiet|--system-remove)
+    [ "$(id -u)" -eq 0 ] || fail "$1 must run as root"
+    [ $# -eq 2 ] || fail "$1 needs one argument"
+    case "$1" in
+      --system-install) system_install "$2" ;;
+      --system-install-quiet)
+        # Distinguish a failed system operation from sudo refusing permission.
+        trap 'status=$?; if [[ $status != 0 && $status -lt 128 ]]; then exit 3; fi' EXIT
+        system_install "$2" yes ;;
+      --system-remove) system_remove "$2" ;;
+    esac
+    exit ;;
+esac
+
+mac="" shortcut=yes remove=no purge=no choose=no
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mac)
+      [ $# -ge 2 ] || fail "--mac needs a value"
+      mac=$2
+      [[ $mac =~ $MAC_PATTERN ]] || fail "Invalid Bluetooth address: $mac"
+      shift ;;
+    --choose) choose=yes ;;
+    --no-shortcut) shortcut=no ;;
+    --remove) remove=yes ;;
+    --purge) purge=yes ;;
+    -h|--help) usage; exit ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+[ "$(id -u)" -ne 0 ] || fail "Run as the desktop user, without sudo"
+[ "$purge" = no ] || [ "$remove" = yes ] || fail "--purge needs --remove"
+if [[ $choose == yes && ( -n $mac || $remove == yes ) ]]; then
+  fail "--choose cannot be combined with --mac or --remove"
+fi
+if [ "$choose" = yes ]; then
+  # Status 125 tells the menu setup was cancelled. Other failures are errors.
+  trap 'if [ "$?" -eq 1 ]; then exit 3; fi' EXIT
+fi
+
+if [ "$remove" = yes ]; then run_remove; else run_install; fi

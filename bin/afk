@@ -1,0 +1,618 @@
+#!/bin/bash
+# Control the Bluetooth proximity lock (afk-bt.service).
+set -u
+USER_LC_ALL=${LC_ALL-}
+export LC_ALL=C
+
+SERVICE=afk-bt.service
+# An active virtual environment puts first on PATH a Python without the menu library.
+if [ -z "${AFK_PYTHON:-}" ]; then
+  AFK_PYTHON=python3
+  if [ -x /usr/bin/python3 ]; then AFK_PYTHON=/usr/bin/python3; fi
+fi
+CONF=${AFK_CONF:-/etc/default/afk-bt}
+SETTINGS_FILE=${AFK_ROOT:-}/etc/afk-bt/settings
+RUN_DIR=${AFK_RUN_DIR:-/run/afk-bt}
+STATE_FILE=$RUN_DIR/state
+LOCK_FILE=$RUN_DIR/lock
+HISTORY_FILE=${AFK_ROOT:-}/var/lib/afk-bt/history
+LOCK_FAILED_MESSAGE="NOT PROTECTED: could not lock the sessions, will retry"
+SERVICE_FAILED_MESSAGE="NOT PROTECTED: the lock service failed. See 'afk log'."
+UNKNOWN_MESSAGE="UNKNOWN: could not query the service"
+
+SELF=$(readlink -f "$0") || exit 1
+SHARE_DIR=${SELF%/*/*}/share/afk-bt
+# shellcheck source=/dev/null
+. "$SHARE_DIR/bluetooth.sh" || exit 1
+LOAD_DEFAULTS=no
+# shellcheck source=share/afk-bt/settings.sh
+. "$SHARE_DIR/settings.sh" || exit 1
+
+usage() {
+  cat <<'USAGE'
+Usage: afk [command]
+
+  on                      start the lock service
+  off                     stop it until it is started again or the PC reboots
+  toggle                  switch between on and off
+  status [--json]          print the current state
+  config [--json]          show the current settings
+  config set NAME VALUE [NAME VALUE ...]
+                           change settings together
+  stats [--json]           show lock history and compare failure limits
+  mark-false [ID] [--undo] mark a false lock or remove its mark
+  skill ...                install, check or remove the agent skill (afk skill --help)
+  language [CODE]          show or set the menu language
+  version                 print the installed version (also --version, -V)
+  log                     show recent events; accepts journalctl options such as -f
+  setup                   choose the phone and enable the service (afk setup --help)
+  update [FILE.deb]       install the latest version; --check only looks for it
+  watch                   notify about lock events and problems
+
+Without a command, open the menu on a terminal when available.
+In scripts, use 'afk status' for the state.
+USAGE
+}
+
+show_logo() {
+  # shellcheck source=share/afk-bt/logo/logo.sh
+  . "$SHARE_DIR/logo/logo.sh" && print_logo
+}
+
+open_menu() {
+  local panel_pid status=0
+  if [[ ! -t 0 || ! -t 1 || ${TERM:-dumb} == dumb || ${AFK_NO_MENU:-} == 1 ||
+        -v CLAUDECODE || -v CLAUDE_CODE_CHILD_SESSION || -v CODEX_TOOL_CALL_ID || -v KILO_PID ||
+        -v CODEX_THREAD_ID || -v AI_AGENT ]]; then
+    return
+  fi
+  if command -v "$AFK_PYTHON" >/dev/null; then
+    # Keep stdin attached to the terminal and forward signals sent to this launcher.
+    LC_ALL="$USER_LC_ALL" "$AFK_PYTHON" -I -B "$SHARE_DIR/menu" panel "$SELF" <&3 3<&- &
+    panel_pid=$!
+    trap 'trap "" TERM HUP INT; kill -TERM "$panel_pid" 2>/dev/null || true; wait "$panel_pid"; exit 143' TERM
+    trap 'trap "" TERM HUP INT; kill -HUP "$panel_pid" 2>/dev/null || true; wait "$panel_pid"; exit 129' HUP
+    trap 'kill -INT "$panel_pid" 2>/dev/null || true' INT
+    while true; do
+      status=0
+      wait "$panel_pid" || status=$?
+      # A trapped signal may have interrupted wait while the menu is still open.
+      kill -0 "$panel_pid" 2>/dev/null || break
+    done
+    trap - TERM HUP INT
+    case "$status" in
+      75) return ;;
+      69) ;;
+      *) exit "$status" ;;
+    esac
+  fi 3<&0
+  echo "To use the menu, install python3-prompt-toolkit (or install afk-bt with uv)." >&2
+}
+
+notifications_enabled() {
+  local settings_status=0
+  local -A overrides running
+  read_settings "$SETTINGS_FILE" overrides || settings_status=$?
+  [[ $settings_status != 1 ]] || return 1
+  if [[ $1 != NOTIFY_EVENTS ]]; then
+    [[ ${overrides[$1]:-${SETTING_DEFAULT[$1]}} == yes ]]
+    return
+  fi
+  read_settings "$RUN_DIR/settings" running published || true
+  [[ $(event_preference "$settings_status" "${overrides[NOTIFY_EVENTS]:-}" "${running[NOTIFY_EVENTS]:-}") == yes ]]
+}
+
+notify() {
+  local kind=$1 message=$2 icon=$3 limit=${4:-10} status=0
+  if [[ $limit -le 0 ]] || ! notifications_enabled "$kind"; then
+    if [ "$kind" = NOTIFY_SWITCH ]; then echo "$message"; fi
+    return 1
+  fi
+  { timeout -s KILL "$limit" notify-send -a "AFK" -i "$icon" "Bluetooth lock" "$message"; } 2>/dev/null || status=$?
+  echo "$message"
+  return "$status"
+}
+
+is_active() { timeout -k 1 3 systemctl is-active -q "$SERVICE" 2>/dev/null; }
+
+service_status() {
+  local properties active="" sub="" key value
+  if [[ ! -e $CONF ]]; then echo unconfigured; return; fi
+  if properties=$(timeout "$@" -k 1 3 systemctl show -p ActiveState,SubState "$SERVICE" 2>/dev/null); then
+    while IFS='=' read -r key value; do
+      case "$key" in
+        ActiveState) active=$value ;;
+        SubState) sub=$value ;;
+      esac
+    done <<< "$properties"
+  fi
+  case "$active:$sub" in
+    active:*) echo on ;;
+    inactive:*) echo off ;;
+    failed:*|activating:auto-restart) echo failed ;;
+    *) echo unknown ;;
+  esac
+}
+
+read_state() {
+  local record="" pattern='^(waiting|unseen|paused|present|absent|unavailable) (0|[1-9][0-9]{0,8}) ([1-9][0-9]{0,8})$'
+  state="" fails="" max_fails=""
+  [[ -f $STATE_FILE && -r $STATE_FILE ]] || return 0
+  # Reading to EOF also detects a NUL or an extra record.
+  if { IFS= read -r -d '' record < "$STATE_FILE"; } 2>/dev/null; then return 0; fi
+  if [[ ${record%$'\n'} =~ $pattern ]]; then
+    state=${BASH_REMATCH[1]} fails=${BASH_REMATCH[2]} max_fails=${BASH_REMATCH[3]}
+  fi
+}
+
+lock_failed() {
+  [[ $state == present ]] || return 1
+  if [ "${#fails}" -eq "${#max_fails}" ]; then
+    [[ ! $fails < $max_fails ]]
+  else
+    [ "${#fails}" -gt "${#max_fails}" ]
+  fi
+}
+
+read_status() {
+  state="" fails="" max_fails="" bluetooth="" lock_on_failure="" failed=false
+  local -A running overrides
+  service=$(service_status "$@")
+  if [[ $service == on ]]; then
+    bluetooth=$(bluetooth_state "$@")
+    # The published state can change during the query.
+    read_state
+    read_settings "$RUN_DIR/settings" running published || true
+    read_settings "$SETTINGS_FILE" overrides || true
+    lock_on_failure=${overrides[LOCK_ON_BLUETOOTH_FAILURE]:-${running[LOCK_ON_BLUETOOTH_FAILURE]:-}}
+    if lock_failed; then failed=true; fi
+  fi
+}
+
+describe_state() {
+  read_status
+  case "$service" in
+    unconfigured) echo "NOT CONFIGURED: run 'afk setup'"; return ;;
+    off) echo "OFF"; return ;;
+    failed) echo "$SERVICE_FAILED_MESSAGE"; return ;;
+    unknown) echo "$UNKNOWN_MESSAGE"; return ;;
+  esac
+  local reason="" effect="" checks="${fails:-0}/${max_fails:-0} failed checks"
+  case "$bluetooth" in
+    off) echo "PAUSED: PC Bluetooth is off, will not lock"; return ;;
+    no-adapter) reason="no Bluetooth adapter" ;;
+    no-service) reason="Bluetooth service does not answer" ;;
+  esac
+  if [ -n "$reason" ] && [ "$state" = present ]; then
+    case "$lock_on_failure" in
+      yes) effect="; these failures count toward a lock" ;;
+      no) effect="; Bluetooth failures do not count toward a lock" ;;
+      *) effect="; could not read the service's Bluetooth failure setting" ;;
+    esac
+  fi
+  if [ "$failed" = true ]; then
+    echo "$LOCK_FAILED_MESSAGE${reason:+. $reason ($checks)$effect}"
+    return
+  fi
+  if [ -n "$reason" ]; then
+    if [ "$state" = present ]; then
+      echo "NOT PROTECTED: $reason ($checks)$effect"
+    else
+      echo "NOT PROTECTED: $reason, will not lock"
+    fi
+    return
+  fi
+  case "$state" in
+    present)
+      if [[ -n $fails && $fails != 0 ]]; then echo "ACTIVE: phone not answering (${fails}/${max_fails:-0})"
+      else echo "ACTIVE: phone present, locks if it moves away"; fi ;;
+    absent) echo "WAITING: already locked, will not lock again until the phone returns" ;;
+    unseen) echo "NOT PROTECTED: phone not seen yet, will not lock" ;;
+    paused) echo "PAUSED: waiting for the service to resume, will not lock" ;;
+    unavailable) echo "NOT PROTECTED: Bluetooth is back, waiting for the service to resume" ;;
+    *)      echo "WAITING: phone not seen yet, will not lock until it answers" ;;
+  esac
+}
+
+json_boolean() {
+  case "$1" in yes) printf true ;; no) printf false ;; *) printf null ;; esac
+}
+
+status_json() {
+  local protected=false json_state=null json_bluetooth=null
+  # Keep the bounded queries in this process group so the menu can cancel a refresh.
+  read_status --foreground
+  if [[ $bluetooth == on && $state == present && $failed == false ]]; then protected=true; fi
+  if [ -n "$state" ]; then json_state=\"$state\"; fi
+  if [ -n "$bluetooth" ]; then json_bluetooth=\"$bluetooth\"; fi
+  printf '{"service":"%s","state":%s,"protected":%s,"bluetooth":%s,' \
+    "$service" "$json_state" "$protected" "$json_bluetooth"
+  printf '"failures":%s,"max_failures":%s,"lock_failed":%s,"lock_on_bluetooth_failure":%s}\n' \
+    "${fails:-null}" "${max_fails:-null}" "$failed" "$(json_boolean "$lock_on_failure")"
+}
+
+load_legacy_settings() {
+  # Keep the phone and all output from the Bash file inside the child.
+  timeout -s KILL 2 env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /bin/bash -uc '
+    SHARE_DIR=$1 CONF=$2 LOAD_DEFAULTS=yes
+    shift 2
+    [[ -f $CONF && -r $CONF ]] || exit 1
+    . "$SHARE_DIR/settings.sh" >/dev/null
+    status=$?
+    # Bash uses status 2 for syntax errors, and a valid file can return it too.
+    if [[ $status == 2 ]]; then /bin/bash -O extglob -n "$CONF" || exit 1; fi
+    print_legacy_settings
+  ' afk "$SHARE_DIR" "$CONF" </dev/null 2>/dev/null
+}
+
+read_legacy_config() {
+  local loaded
+  if loaded=$(load_legacy_settings); then
+    parse_settings "$1" published <<< "$loaded" || true
+  fi
+}
+
+event_preference() {
+  local settings_status=$1 value=${2:-$3}
+  local assignment="^[[:blank:]]*NOTIFY_EVENTS=(no|'no'|\"no\")([[:blank:]]+#.*)?[[:blank:]]*$"
+  local -A manual
+  shift 3
+  [[ $settings_status != 1 ]] || return 0
+  if [[ -z $value ]]; then
+    # The settings command may already have tried Bash for the other values.
+    if (( $# )); then
+      value=$1
+    else
+      read_legacy_config manual
+      value=${manual[NOTIFY_EVENTS]:-}
+    fi
+    if [[ -z $value ]]; then
+      if [[ ! -e $CONF && ! -L $CONF ]]; then
+        # Reuse the settings reader's ancestor check for an absent path.
+        read_settings "$CONF" manual || return 0
+      else
+        [[ -f $CONF && -r $CONF ]] || return 0
+        if grep -Eq -- "$assignment" "$CONF" 2>/dev/null; then
+          value=no
+        elif [[ $? != 1 ]]; then
+          return 0
+        fi
+      fi
+    fi
+  fi
+  printf '%s' "${value:-${SETTING_DEFAULT[NOTIFY_EVENTS]}}"
+}
+
+declare -A configured pending
+read_config() {
+  local setting published=no service_status=0 settings_status=0
+  local -A overrides running manual
+  local -a manual_events=()
+  read_settings "$SETTINGS_FILE" overrides || settings_status=$?
+  read_settings "$RUN_DIR/settings" running published || true
+  timeout -s KILL 1 systemctl is-active -q "$SERVICE" 2>/dev/null || service_status=$?
+  case "$service_status" in
+    0) published=yes ;;
+    3) ;;
+    *) if [[ -e $RUN_DIR/settings || -L $RUN_DIR/settings ]]; then published=yes; fi ;;
+  esac
+  if [[ $published == no || ( $service_status == 0 && $1 == show ) ]]; then
+    read_legacy_config manual
+    manual_events=("${manual[NOTIFY_EVENTS]:-}")
+  fi
+  configured[NOTIFY_EVENTS]=$(event_preference "$settings_status" "${overrides[NOTIFY_EVENTS]:-}" \
+    "${running[NOTIFY_EVENTS]:-}" "${manual_events[@]}")
+  for setting in "${SETTINGS[@]}"; do
+    [[ $setting != NOTIFY_EVENTS ]] || continue
+    if [[ -v 'overrides[$setting]' ]]; then
+      configured[$setting]=${overrides[$setting]}
+    elif [[ $setting == NOTIFY_* || $setting == UPDATE_CHECK ]]; then
+      if [[ $settings_status != 1 ]]; then configured[$setting]=${SETTING_DEFAULT[$setting]}; fi
+    elif [[ $published == yes ]]; then
+      configured[$setting]=${running[$setting]:-}
+      if [[ -n ${configured[$setting]} && -v 'manual[$setting]' &&
+            ${manual[$setting]} != "${configured[$setting]}" && $settings_status != 1 ]]; then
+        pending[$setting]=${manual[$setting]}
+      fi
+    elif [[ $settings_status != 1 ]]; then
+      configured[$setting]=${manual[$setting]:-}
+    fi
+  done
+}
+
+show_config() {
+  local setting failures interval wait
+  read_config show
+  for setting in "${SETTINGS[@]}"; do
+    printf '%s=%s' "$setting" "${configured[$setting]:-unavailable}"
+    if [[ -v 'pending[$setting]' ]]; then
+      printf ' (%s pending a restart)' "${pending[$setting]}"
+    fi
+    printf '\n'
+  done
+  failures=${configured[FAILURES]:-}
+  interval=${configured[INTERVAL]:-}
+  wait=${configured[TIMEOUT]:-}
+  # A typical failed ping includes time to connect as well as the echo timeout.
+  if [[ -n $failures && -n $interval && -n $wait ]]; then
+    printf 'Estimated usual time to lock: about %s seconds\n' "$((failures * (interval + wait + 2)))"
+  else
+    echo "Estimated usual time to lock: unavailable"
+  fi
+}
+
+config_json() {
+  local setting value separator=""
+  read_config json
+  printf '{'
+  for setting in "${SETTINGS[@]}"; do
+    value=${configured[$setting]:-null}
+    printf '%s"%s":{' "$separator" "$setting"
+    if [[ -v 'SETTING_MIN[$setting]' ]]; then
+      printf '"value":%s,"default":%s,"type":"integer","min":%s,"max":%s}' \
+        "$value" "${SETTING_DEFAULT[$setting]}" "${SETTING_MIN[$setting]}" "${SETTING_MAX[$setting]}"
+    else
+      printf '"value":%s,"default":%s,"type":"boolean"}' \
+        "$(json_boolean "$value")" "$(json_boolean "${SETTING_DEFAULT[$setting]}")"
+    fi
+    separator=,
+  done
+  printf '}\n'
+}
+
+history_stats() {
+  local per_check="" interval wait
+  read_config json
+  interval=${configured[INTERVAL]:-}
+  wait=${configured[TIMEOUT]:-}
+  if [[ -n $interval && -n $wait ]]; then per_check=$((interval + wait + 2)); fi
+  exec "$AFK_PYTHON" -I -B "$SHARE_DIR/history.py" stats \
+    "${configured[HISTORY_DAYS]:-}" "${configured[FAILURES]:-}" "$per_check" "$@"
+}
+
+set_config() {
+  local name value root=${AFK_ROOT:-} helper result action old
+  local started=$SECONDS status=0 index=0 service_change=no silence=no
+  local -a replies output changes=()
+  validate_setting_pairs 'afk config set' "$@" || return $?
+  if ! command -v pkexec >/dev/null; then
+    echo "pkexec is required. To change settings by hand, edit /etc/afk-bt/settings as root." >&2
+    return 1
+  fi
+  case "$SHARE_DIR" in
+    "$root/usr/share/afk-bt"|"$root/usr/local/share/afk-bt") helper=$SHARE_DIR/set-config ;;
+    *)
+      helper=$root/usr/local/share/afk-bt/set-config
+      if [ ! -x "$helper" ]; then helper=$root/usr/share/afk-bt/set-config; fi ;;
+  esac
+  if [ ! -x "$helper" ]; then
+    echo "The settings helper is missing. Run 'afk setup' to install it." >&2
+    return 1
+  fi
+  read_config set
+  result=$(timeout -s KILL 6 pkexec --disable-internal-agent "$helper" "$@") || status=$?
+  if (( status == 2 && $# > 2 )); then
+    echo "The settings helper needs an update. Run 'afk setup' to install it." >&2
+    return 1
+  fi
+  (( status == 0 )) || return "$status"
+  mapfile -t replies <<< "$result"
+  if (( ${#replies[@]} != $# / 2 )); then
+    echo "Could not read the result from the settings helper." >&2
+    return 1
+  fi
+  while (( $# )); do
+    name=$1 value=$2
+    if [[ $name == NOTIFY_EVENTS && $value == no ]]; then silence=yes; fi
+    read -r action old <<< "${replies[index]}"
+    case "$action" in
+      same) output+=("$name is already $value") ;;
+      changed)
+        old=${old:-${configured[$name]:-}}
+        service_setting_value "$name" "$old" || old=unavailable
+        changes+=("$name: $old → $value")
+        output+=("${changes[-1]}")
+        if [[ $name != NOTIFY_* && $name != UPDATE_CHECK ]]; then service_change=yes; fi ;;
+      *) echo "Could not read the result from the settings helper." >&2; return 1 ;;
+    esac
+    (( index += 1 ))
+    shift 2
+  done
+  printf '%s\n' "${output[@]}"
+  if [[ $service_change == yes ]]; then echo "The service applies the change on its next check."; fi
+  if [[ $silence == no ]] && (( ${#changes[@]} )); then
+    printf -v result '%s\n' "${changes[@]}"
+    notify NOTIFY_EVENTS "${result%$'\n'}" dialog-information "$((9 - SECONDS + started))" >/dev/null || true
+  fi
+}
+
+switch_service() {
+  if ! systemctl "$1" "$SERVICE"; then
+    notify NOTIFY_SWITCH "Could not $1 the service (is the polkit rule installed?)" dialog-error
+    return 1
+  fi
+  if [ "$1" = stop ]; then
+    notify NOTIFY_SWITCH "OFF until turned on again or the PC reboots" bluetooth-disabled || true
+    return
+  fi
+  sleep 3   # give the first ping time to finish
+  local message
+  message=$(describe_state)
+  case "$message" in
+    ACTIVE*|WAITING*) notify NOTIFY_SWITCH "$message" bluetooth-active || true ;;
+    *)       notify NOTIFY_SWITCH "$message" bluetooth-disabled || true ;;
+  esac
+}
+
+read_lock() {
+  local record="" number='(0|[1-9][0-9]{0,11})' pattern
+  lock_id="" return_id=""
+  [[ -f $LOCK_FILE && -r $LOCK_FILE ]] || return 0
+  if { IFS= read -r -d '' record < "$LOCK_FILE"; } 2>/dev/null; then return 0; fi
+  pattern="^$number( $number)?"$'\n'"$"
+  if [[ $record =~ $pattern ]]; then
+    lock_id=${BASH_REMATCH[1]} return_id=${BASH_REMATCH[3]}
+  fi
+}
+
+session_unlocked() {
+  local deadline=$1 session hint budget
+  # Leave enough time to check warnings even if logind does not answer.
+  budget=$((deadline - SECONDS))
+  (( budget > 0 )) || return 1
+  if (( budget > 3 )); then budget=3; fi
+  session=$(timeout -s KILL "$budget" loginctl show-user "$UID" -p Display --value) 2>/dev/null || return 1
+  [[ $session =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || return 1
+  budget=$((deadline - SECONDS))
+  (( budget > 0 )) || return 1
+  if (( budget > 3 )); then budget=3; fi
+  hint=$(timeout -s KILL "$budget" loginctl show-session "$session" -p LockedHint --value) 2>/dev/null || return 1
+  [[ $hint == no ]]
+}
+
+notify_return() {
+  local id=$1 seconds=$2 hour days message reply sender="" title="Bluetooth lock"
+  local offer=no status=3
+  local -A overrides running
+  hour=$(date -d "@$id" +%H:%M) || return 0
+  message="Locked at $hour; the phone answered $seconds s later"
+  read_settings "$SETTINGS_FILE" overrides || true
+  read_settings "$RUN_DIR/settings" running published || true
+  days=${overrides[HISTORY_DAYS]:-${running[HISTORY_DAYS]:-}}
+  if [[ $days != 0 && -f $HISTORY_FILE && -r $HISTORY_FILE ]]; then offer=yes; fi
+  notifications_enabled NOTIFY_EVENTS || return 0
+  reply=$(mktemp) || return 0
+  trap 'rm -f -- "$reply"' EXIT
+  trap '[[ -z $sender ]] || { kill -TERM "$sender" 2>/dev/null || true; wait "$sender"; }; exit' TERM HUP INT
+  if [[ $offer == yes ]]; then
+    # Not notify-send: its AppArmor profile in Ubuntu 26.04 blocks the buttons.
+    timeout -k 1 610 "$AFK_PYTHON" -I -B "$SHARE_DIR/notice.py" \
+      600 false-lock "Mark as false" "$title" "$message" > "$reply" 2>/dev/null &
+    sender=$!
+    wait "$sender"
+    status=$?
+    message+=". Run 'afk mark-false $id' if it was a mistake."
+  fi
+  if (( status == 0 )); then
+    if [[ $(<"$reply") == false-lock ]] && ! "$SELF" mark-false "$id" &&
+       notifications_enabled NOTIFY_EVENTS; then
+      timeout -s KILL 10 notify-send -a AFK -i dialog-error "$title" "Could not mark the lock as false."
+    fi
+  elif (( status != 124 && status != 137 )) && notifications_enabled NOTIFY_EVENTS; then
+    timeout -k 1 10 notify-send -a AFK -i dialog-information "$title" "$message" &
+    sender=$!
+    wait "$sender"
+  fi
+}
+
+stop_watch() {
+  local pid
+  local -a children
+  mapfile -t children < <(jobs -p)
+  for pid in "${children[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+  # Name each one: in a trap, Bash 5.3 can spin forever in a wait without arguments.
+  for pid in "${children[@]}"; do wait "$pid" 2>/dev/null || true; done
+  exit 0
+}
+
+watch_state() {
+  local previous="" warned=no warning lock_id return_id seen next_warning=0 delay poll
+  read_lock
+  seen=$lock_id
+  trap stop_watch TERM HUP INT
+  while true; do
+    # SECONDS follows the clock of the PC, which can be set back.
+    if (( SECONDS >= next_warning || next_warning > SECONDS + 30 )); then
+      next_warning=$((SECONDS + 30))
+      read_state
+      if [[ ! -e $STATE_FILE && $(service_status) == failed ]]; then state="service-failed"; fi
+      if lock_failed; then state=lock-failed; fi
+      if [ "$state" != "$previous" ]; then warned=no; fi
+      if [ "$warned" = no ]; then
+        case "$state" in
+          unseen) warning="NOT PROTECTED: phone not seen yet, will not lock" ;;
+          unavailable) warning="NOT PROTECTED: PC Bluetooth is unavailable, will not lock" ;;
+          lock-failed) warning=$LOCK_FAILED_MESSAGE ;;
+          service-failed) warning=$SERVICE_FAILED_MESSAGE ;;
+          *) warning="" ;;
+        esac
+        if [ -n "$warning" ] && { [ "$state" = unseen ] || [ "$state" = "$previous" ]; }; then
+          notify NOTIFY_EVENTS "$warning" dialog-warning && warned=yes
+        fi
+      fi
+      previous=$state
+    fi
+    poll=30
+    read_lock
+    if [[ -n $return_id && $lock_id != "$seen" ]]; then
+      if (( return_id < lock_id || return_id - lock_id > 120 )); then
+        seen=$lock_id
+      elif notifications_enabled NOTIFY_EVENTS; then
+        if session_unlocked "$next_warning"; then
+          seen=$lock_id
+          notify_return "$lock_id" "$((return_id - lock_id))" >/dev/null 2>&1 &
+        else
+          poll=5
+        fi
+      fi
+    fi
+    delay=$((next_warning - SECONDS))
+    if (( delay > poll )); then delay=$poll; fi
+    if (( delay > 0 )); then
+      sleep "$delay" &
+      wait "$!"
+    fi
+  done
+}
+
+if [ "$#" -eq 0 ]; then
+  open_menu
+  show_logo
+  describe_state
+  echo
+  usage
+  exit
+fi
+command=$1
+shift
+case "$command" in
+  setup)
+    case " $* " in *" -h "*|*" --help "*|*" --remove "*) ;; *) show_logo ;; esac
+    exec bash "$SHARE_DIR/setup" "$@" ;;
+  version|--version|-V) if [ "$#" -eq 0 ]; then cat -- "$SHARE_DIR/version"; exit; fi ;;
+  log)   exec journalctl -u "$SERVICE" -n 50 "$@" ;;
+  status)
+    if [ "$#" -eq 1 ] && [ "$1" = --json ]; then status_json; exit; fi ;;
+  config)
+    if [[ ${1:-} == set ]]; then shift; set_config "$@"; exit; fi
+    case "$#:${1:-}" in
+      0:) show_config; exit ;;
+      1:--json) config_json; exit ;;
+    esac ;;
+  stats) history_stats "$@" ;;
+  update)
+    [ "$(id -u)" -ne 0 ] || { echo "Run as the desktop user, without sudo" >&2; exit 1; }
+    exec "$AFK_PYTHON" -I -B "$SHARE_DIR/update.py" "$SELF" "$@" ;;
+  mark-false) exec "$AFK_PYTHON" -I -B "$SHARE_DIR/history.py" mark-false "$@" ;;
+  skill) exec "$AFK_PYTHON" -I -B "$SHARE_DIR/skill.py" "$@" ;;
+  language)
+    LC_ALL="$USER_LC_ALL" exec "$AFK_PYTHON" -I -B "$SHARE_DIR/menu" language "$@" ;;
+esac
+
+[ $# -eq 0 ] || { usage >&2; exit 2; }
+case "$command" in
+  on)     switch_service start ;;
+  off)    switch_service stop ;;
+  toggle)
+    if is_active; then switch_service stop
+    else
+      case $? in
+        3) switch_service start ;;
+        *) notify NOTIFY_SWITCH "$UNKNOWN_MESSAGE" dialog-error >&2 || true; exit 1 ;;
+      esac
+    fi ;;
+  status) describe_state ;;
+  watch)  watch_state ;;
+  -h|--help|help) usage ;;
+  *) echo "Unknown command: $command" >&2; usage >&2; exit 2 ;;
+esac

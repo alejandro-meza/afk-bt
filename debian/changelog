@@ -1,0 +1,14 @@
+afk-bt (0.4.0) resolute; urgency=medium
+
+  * First public release.
+  * Lock the session when the phone stops answering over Bluetooth.
+  * Keep a history of what the service saw, with statistics and marks for
+    false locks.
+  * Open a full-screen menu with the state, activity, settings, the phone and
+    the language. Translations are one JSON file each.
+  * Add afk update, which finds, checks and installs a new version, and a
+    daily check with UPDATE_CHECK, off by default.
+  * Ship an agent skill and install, check or remove it with afk skill,
+    for the user or for one project.
+
+ -- Alejandro Meza <130723802+alejandro-meza@users.noreply.github.com>  Sun, 27 Dec 2026 12:00:00 -0300

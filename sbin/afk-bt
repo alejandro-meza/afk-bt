@@ -1,0 +1,261 @@
+#!/bin/bash
+# afk-bt: lock every session when a paired phone stops answering over Bluetooth.
+# It only locks, never unlocks, and it arms itself once the phone has been seen.
+# Installed in the sbin directory of the prefix; configured in /etc/default/afk-bt.
+set -u
+export LC_ALL=C
+
+CONF=${AFK_CONF:-/etc/default/afk-bt}
+SETTINGS_FILE=${AFK_ROOT:-}/etc/afk-bt/settings
+RUN_DIR=${AFK_RUN_DIR:-/run/afk-bt}
+STATE_FILE=$RUN_DIR/state
+VERSION_FILE=$RUN_DIR/version
+LOCK_FILE=$RUN_DIR/lock
+EX_CONFIG=78   # the unit does not restart the service on this status
+
+config_error() { echo "Configuration error: $1" >&2; exit "$EX_CONFIG"; }
+
+SELF=$(readlink -f "$0") || exit 1
+SHARE_DIR=${SELF%/*/*}/share/afk-bt
+version=""
+{ IFS= read -r version < "$SHARE_DIR/version"; } 2>/dev/null || true
+LOAD_DEFAULTS=yes
+[[ -f $CONF && -r $CONF ]] || config_error "cannot read $CONF"
+# shellcheck source=share/afk-bt/settings.sh
+. "$SHARE_DIR/settings.sh"
+# shellcheck source=/dev/null
+. "$SHARE_DIR/bluetooth.sh" || exit 1
+# shellcheck source=share/afk-bt/history.sh
+. "$SHARE_DIR/history.sh" || exit 1
+
+[[ ${BT_MAC:-} =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ ]] || config_error "BT_MAC is missing or invalid"
+declare -A settings=()
+
+published_settings=""
+settings_problem=0
+refresh_settings() {
+  local name value snapshot="" problem=0
+  local -A overrides
+  read_settings "$SETTINGS_FILE" overrides || problem=$?
+  if [[ $problem != 0 && $problem != "$settings_problem" ]]; then
+    echo "Ignoring unreadable or damaged settings overrides" >&2
+  fi
+  settings_problem=$problem
+  if [[ $problem == 1 && ${#settings[@]} != 0 ]]; then return 0; fi
+  for name in "${SETTINGS[@]}"; do
+    value=${overrides[$name]:-${legacy_settings[$name]}}
+    # Keep the last valid value if an override is removed while running.
+    if service_setting_value "$name" "$value"; then
+      settings[$name]=$value
+    elif [[ ! -v 'settings[$name]' ]]; then
+      case "$name" in
+        LOCK_ON_BLUETOOTH_FAILURE) config_error "$name must be yes or no" ;;
+        WARN_AFTER) config_error "$name must be an integer from 0 to 999999999" ;;
+        HISTORY_DAYS) config_error "$name must be an integer from 0 to 365" ;;
+        *) config_error "$name must be a positive integer up to 999999999" ;;
+      esac
+    fi
+    snapshot+="$name=${settings[$name]}"$'\n'
+  done
+  [[ $snapshot != "$published_settings" ]] || return 0
+  if ! printf '%s' "$snapshot" > "$RUN_DIR/settings.tmp" ||
+     ! mv -fT "$RUN_DIR/settings.tmp" "$RUN_DIR/settings"; then
+    echo "Could not publish settings to $RUN_DIR/settings" >&2
+    return 0
+  fi
+  if [[ -n $published_settings ]]; then echo "Settings changed"; fi
+  published_settings=$snapshot
+}
+
+# waiting: phone not seen yet    unseen: still waiting after WARN_AFTER
+# paused:  PC Bluetooth is off   present: armed    absent: already locked
+# unavailable: no adapter or Bluetooth service does not answer
+state=""
+fails=0
+waiting_since=0
+absence_failures=0
+awaiting_return=no
+locked_at=""
+lock_file_problem=no
+
+# The CLI reads this file, so replace it atomically.
+write_state() {
+  if ! printf '%s %s %s\n' "$state" "$fails" "${settings[FAILURES]}" > "$STATE_FILE.tmp" ||
+     ! mv -fT "$STATE_FILE.tmp" "$STATE_FILE"; then
+    echo "Could not publish state to $STATE_FILE" >&2
+    exit 1
+  fi
+}
+
+set_state() { state=$1; fails=${2:-0}; write_state; }
+
+start_waiting() { waiting_since=$EPOCHSECONDS; set_state waiting; }
+
+publish_lock() {
+  if (umask 022; printf '%s\n' "$1" > "$LOCK_FILE.tmp" && mv -fT "$LOCK_FILE.tmp" "$LOCK_FILE") 2>/dev/null; then
+    lock_file_problem=no
+  elif [[ $lock_file_problem == no ]]; then
+    echo "Could not publish the last lock" >&2
+    lock_file_problem=yes
+  fi
+}
+
+record_failure() {
+  if (( absence_failures < 20 )); then
+    absence_failures=$((absence_failures + 1))
+    history_event "$1" failed "$absence_failures"
+  fi
+}
+
+end_absence() {
+  if (( absence_failures )) || [[ $awaiting_return == yes ]]; then
+    history_event "$EPOCHSECONDS" ended
+  fi
+  absence_failures=0
+  awaiting_return=no
+}
+
+count_failure() {
+  local message failed_at=$EPOCHSECONDS
+  if (( fails < 999999999 )); then fails=$((fails + 1)); fi
+  message="$1 ($fails/${settings[FAILURES]}) after ${2}s${3:+: $3}"
+  # Attempt a due lock before publishing, allowing one second for termination.
+  if [ "$fails" -lt "${settings[FAILURES]}" ]; then
+    echo "$message"
+  elif timeout -k 1 9 loginctl lock-sessions >/dev/null 2>&1; then
+    locked_at=$EPOCHSECONDS
+    awaiting_return=yes
+    echo "$message"
+    echo "Sessions locked"
+    waiting_since=$locked_at
+    record_failure "$failed_at"
+    history_event "$locked_at" locked
+    publish_lock "$locked_at"
+    set_state absent
+    return
+  else
+    echo "$message. Could not lock the sessions: will retry" >&2
+  fi
+  record_failure "$failed_at"
+  write_state
+}
+
+refresh_settings
+# One handler all the time: Bash can lose a signal while a trap is being replaced.
+handle_signal() {
+  if [[ $storing == no ]]; then exit 0; fi
+  history_stop=yes
+}
+
+store_events() {
+  storing=yes
+  flush_history
+  storing=no
+  if [[ $history_stop != no ]]; then exit 0; fi
+}
+
+leave() {
+  trap '' TERM HUP INT
+  if [[ -n $sleeper ]]; then
+    kill -KILL "$sleeper" 2>/dev/null
+    wait "$sleeper" 2>/dev/null || true
+  fi
+  end_absence
+  flush_history
+}
+
+sleeper="" storing=no
+trap leave EXIT
+trap handle_signal TERM HUP INT
+echo "Start: ping every ${settings[INTERVAL]}s, lock after ${settings[FAILURES]} failures (timeout ${settings[TIMEOUT]}s)"
+start_waiting
+# The new version must never appear alongside a previous process's armed state.
+if ! { [[ -n $version ]] && printf '%s\n' "$version" > "$VERSION_FILE.tmp" &&
+       mv -fT -- "$VERSION_FILE.tmp" "$VERSION_FILE"; }; then
+  echo "Could not publish the running version to $VERSION_FILE" >&2
+  rm -f -- "$VERSION_FILE.tmp" "$VERSION_FILE"
+fi
+
+while true; do
+  previous_limit=${settings[FAILURES]}
+  previous_warn_after=${settings[WARN_AFTER]}
+  refresh_settings
+  if [[ ${settings[FAILURES]} != "$previous_limit" ]]; then
+    if (( fails >= previous_limit )); then
+      fails=${settings[FAILURES]}
+    elif (( fails >= settings[FAILURES] )); then
+      fails=$((settings[FAILURES] - 1))
+    fi
+  fi
+  check_start=$EPOCHSECONDS
+  if [[ $state == unseen && ${settings[WARN_AFTER]} != "$previous_warn_after" ]] &&
+     (( settings[WARN_AFTER] == 0 || check_start - waiting_since < settings[WARN_AFTER] )); then
+    set_state waiting
+  fi
+  bluetooth=$(bluetooth_state)
+  if [ "$bluetooth" = on ]; then
+    case "$state" in
+      paused) start_waiting ;;
+      unavailable) set_state waiting ;;
+    esac
+    ping_start=$EPOCHSECONDS
+    if ping_output=$(ping_phone -c 1 -t "${settings[TIMEOUT]}" "$BT_MAC"); then
+      returned_at=$EPOCHSECONDS
+      if (( absence_failures )); then history_event "$returned_at" returned; fi
+      if [[ $awaiting_return == yes ]]; then
+        publish_lock "$locked_at $returned_at"
+      elif [[ $state != present ]]; then
+        history_event "$returned_at" armed
+      fi
+      absence_failures=0
+      awaiting_return=no
+      [ "$state" != present ] && echo "Phone present: armed"
+      if [ "$state" != present ] || [ "$fails" -ne 0 ]; then set_state present; fi
+    else
+      ping_status=$?
+      ping_duration=$((EPOCHSECONDS - ping_start))
+      if [[ $state == present ]]; then bluetooth=$(bluetooth_state); fi
+      if [ "$bluetooth" = on ] && [ "$ping_status" -eq 2 ]; then bluetooth=no-service; fi
+      if [ "$bluetooth" = on ] && [ "$state" = present ]; then
+        reason=$(sed -E 's/([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}/[address omitted]/g' <<< "${ping_output##*$'\n'}")
+        count_failure "No answer from phone" "$ping_duration" "${reason:-ping failed without output}"
+      elif [[ $bluetooth == on && $state == absent && $awaiting_return == yes ]]; then
+        record_failure "$EPOCHSECONDS"
+      elif [ "$bluetooth" = on ] && [ "$state" = waiting ] && [ "${settings[WARN_AFTER]}" -gt 0 ] &&
+           [ $((EPOCHSECONDS - waiting_since)) -ge "${settings[WARN_AFTER]}" ]; then
+        echo "Phone not seen for ${settings[WARN_AFTER]}s: not armed, will not lock"
+        set_state unseen
+      fi
+    fi
+  fi
+  case "$bluetooth" in
+    off)
+      if [ "$state" != paused ]; then
+        end_absence
+        echo "PC Bluetooth is off: paused, will not lock"
+        set_state paused
+      fi ;;
+    no-adapter|no-service)
+      case "$bluetooth" in
+        no-adapter) reason="No Bluetooth adapter" ;;
+        no-service) reason="Bluetooth service does not answer" ;;
+      esac
+      if [ "$state" = present ] && [ "${settings[LOCK_ON_BLUETOOTH_FAILURE]}" = yes ]; then
+        count_failure "$reason" "$((EPOCHSECONDS - check_start))"
+        if [[ $state == absent ]]; then end_absence; fi
+      elif [ "$state" != unavailable ]; then
+        end_absence
+        echo "$reason: unavailable, will not lock"
+        case "$state" in present|paused) waiting_since=$EPOCHSECONDS ;; esac
+        set_state unavailable
+      fi ;;
+  esac
+  if [[ ${settings[FAILURES]} != "$previous_limit" ]]; then write_state; fi
+  # Start the first check before any history maintenance. Use the pause for I/O.
+  sleep "${settings[INTERVAL]}" &
+  sleeper=$!
+  store_events
+  # Bash can lose a signal in rare cases. The one that ended the pause is enough to leave.
+  wait "$sleeper" || exit 0
+  sleeper=""
+done

@@ -1,0 +1,29 @@
+#!/bin/sh
+set -e
+
+local_unit=/usr/local/lib/systemd/system/afk-bt.service
+local_link=/etc/systemd/system/multi-user.target.wants/afk-bt.service
+restore_link=no
+
+case "$1" in
+    abort-install)
+        if [ -z "${DPKG_ROOT:-}" ]; then rm -f /run/afk-bt-installed; fi ;;
+    remove)
+        if [ -e "$local_unit" ]; then exit 0; fi ;;
+    purge)
+        if [ -e "$local_unit" ]; then
+            echo "afk-bt: Keeping /etc/default/afk-bt, /etc/afk-bt and /var/lib/afk-bt for the copy in /usr/local."
+            # The generated cleanup forgets that the package enabled the unit, and may take this link with it.
+            if [ -L "$local_link" ]; then restore_link=yes; fi
+        else
+            rm -f /etc/default/afk-bt
+            rm -rf /etc/afk-bt /var/lib/afk-bt
+        fi ;;
+esac
+
+#DEBHELPER#
+
+if [ "$restore_link" = yes ] && [ ! -L "$local_link" ]; then
+    mkdir -p "${local_link%/*}"
+    ln -s "$local_unit" "$local_link"
+fi

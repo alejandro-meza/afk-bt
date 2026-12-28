@@ -1,0 +1,7 @@
+[Unit]
+Description=Look for a new version of afk-bt if UPDATE_CHECK is yes
+
+[Service]
+Type=oneshot
+ExecStart=@PREFIX@/bin/afk update --scheduled
+TimeoutStartSec=60

@@ -1,0 +1,25 @@
+#!/bin/bash
+# Build the Debian package in a container and leave it in dist/. Needs Docker.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+IMAGE=${IMAGE:-ubuntu:26.04}
+mkdir -p dist
+
+# Send only files git knows or would add, so ignored files cannot reach the package.
+# Build a release from a clean tree: an untracked file that is not ignored is sent too.
+git ls-files -z --cached --others --exclude-standard --deduplicate |
+  while IFS= read -r -d '' file; do [ ! -e "$file" ] || printf '%s\0' "$file"; done |
+  tar --null --files-from=- -c |
+  docker run --rm -i -e OWNER="$(id -u):$(id -g)" -v "$PWD/dist:/out" "$IMAGE" bash -euc '
+    export DEBIAN_FRONTEND=noninteractive
+    mkdir -p /build/afk-bt
+    tar -x --no-same-owner -C /build/afk-bt
+    { apt-get update -q; apt-get install -qy --no-install-recommends \
+        build-essential debhelper lintian python3 python3-prompt-toolkit; } > /tmp/apt.log 2>&1 ||
+      { tail -20 /tmp/apt.log; exit 1; }
+    cd /build/afk-bt
+    dpkg-buildpackage -us -uc -b
+    lintian --allow-root --info ../*.changes || true
+    install -o "${OWNER%:*}" -g "${OWNER#*:}" -m 644 ../*.deb /out/
+  '
+ls -l dist/*.deb

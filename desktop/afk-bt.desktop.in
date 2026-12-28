@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AFK (toggle)
+Comment=Turn the Bluetooth proximity lock on or off
+Exec=@PREFIX@/bin/afk toggle
+Icon=bluetooth-active
+Terminal=false
+Categories=Utility;

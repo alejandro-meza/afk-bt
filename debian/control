@@ -1,0 +1,17 @@
+Source: afk-bt
+Section: utils
+Priority: optional
+Maintainer: Alejandro Meza <130723802+alejandro-meza@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), python3 (>= 3.10) <!nocheck>, python3-prompt-toolkit (>= 3.0.28) <!nocheck>
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+
+Package: afk-bt
+Architecture: all
+Depends: bluez, libnotify-bin, pkexec, python3 (>= 3.10), sudo, ${misc:Depends}
+Recommends: ca-certificates, libglib2.0-bin, polkitd, python3-gi, python3-prompt-toolkit (>= 3.0.28)
+Description: lock the session when a phone leaves Bluetooth range
+ A systemd service pings your chosen phone over Bluetooth and locks every
+ session after several consecutive failures. It never unlocks a session.
+ .
+ Run 'afk setup' as the desktop user after installing to choose the phone.

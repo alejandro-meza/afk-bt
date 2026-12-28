@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Generated packages
+build/
+dist/
+
+# Editors and operating system
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Real configuration holds the address of someone's phone. Only the example is published.
+*.conf
+
+# Working material that is not the project.
+.local/
+.docs/
+/docs/private/
+
+# Secrets
+.env
+.env.*
+!.env.example
+secrets/
+credentials/
+*.key
+*.pem

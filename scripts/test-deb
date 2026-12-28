@@ -1,0 +1,536 @@
+#!/bin/bash
+# Install, configure, upgrade, remove and purge dist/*.deb in a container. Needs Docker.
+# systemd is not running there: units are enabled for real, but never started.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+IMAGE=${IMAGE:-ubuntu:26.04}
+
+# The update from 0.2.0 needs that package. Without it and without its tag, those checks are skipped.
+previous=dist/afk-bt_0.2.0_all.deb
+if [ ! -f "$previous" ] && ! git rev-parse -q --verify 'v0.2.0^{commit}' > /dev/null 2>&1; then
+  echo "skipped: the update from 0.2.0 ($previous is not here)"
+elif [ ! -f "$previous" ]; then
+  git archive v0.2.0 | docker run --rm -i -v "$PWD/dist:/out" "$IMAGE" bash -euc '
+    export DEBIAN_FRONTEND=noninteractive
+    mkdir /build
+    tar -x --no-same-owner -C /build
+    { apt-get update -q; apt-get install -qy --no-install-recommends \
+        build-essential debhelper; } > /tmp/apt.log 2>&1 ||
+      { tail -20 /tmp/apt.log; exit 1; }
+    cd /build
+    DEB_BUILD_PROFILES=nocheck DEB_BUILD_OPTIONS=nocheck dpkg-buildpackage -us -uc -b
+    install -m 644 ../afk-bt_0.2.0_all.deb /out/
+  '
+fi
+
+run_checks() {
+  docker run --rm -i -v "$PWD:/src:ro" "$IMAGE" bash -eu -s -- "$1" <<'CONTAINER'
+export DEBIAN_FRONTEND=noninteractive
+mode=$1
+MAC=02:00:00:00:00:01
+# Older builds can still be in dist/.
+DEB=/src/dist/afk-bt_$(sed -nE '1s/.*\((.+)\).*/\1/p' /src/debian/changelog)_all.deb
+PREVIOUS=/src/dist/afk-bt_0.2.0_all.deb
+check() { if "${@:2}"; then echo "ok: $1"; else echo "FAILED: $1"; exit 1; fi; }
+missing() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+
+apt-get update -q > /dev/null
+if [ "$mode" = with-recommends ]; then
+  apt-get install -qy systemd dbus polkitd > /tmp/apt.log 2>&1
+
+  # An earlier installation from uv or a checkout, enabled as "afk setup" leaves it.
+  mkdir -p /usr/local/lib/systemd/system
+  sed 's#@PREFIX@#/usr/local#' /src/systemd/afk-bt.service.in > /usr/local/lib/systemd/system/afk-bt.service
+  install -D -m 644 /src/share/afk-bt/bluetooth.sh /usr/local/share/afk-bt/bluetooth.sh
+  install -m 644 /src/share/afk-bt/settings.sh /usr/local/share/afk-bt/settings.sh
+  install -m 644 /src/share/afk-bt/history.{py,sh} /usr/local/share/afk-bt/
+  install -m 755 /src/share/afk-bt/set-config /usr/local/share/afk-bt/set-config
+  cp -R /src/share/afk-bt/{menu,locales,logo} /usr/local/share/afk-bt/
+  mkdir -p /etc/polkit-1/rules.d
+  sed 's#@PREFIX@#/usr/local#g' /src/polkit/50-afk-bt.rules.in > /etc/polkit-1/rules.d/50-afk-bt.rules
+  install -m 755 /src/sbin/afk-bt /usr/local/sbin/
+  systemctl enable afk-bt.service 2> /dev/null
+  printf 'BT_MAC=%s\nFAILURES=4\n' "$MAC" > /etc/default/afk-bt
+
+  if [ -f "$PREVIOUS" ]; then
+    apt-get install -qy --no-install-recommends "$PREVIOUS" > /tmp/old-install.log 2>&1 ||
+      { cat /tmp/old-install.log; exit 1; }
+    check "the installed version is 0.2.0" test "$(dpkg-query -W -f='${Version}' afk-bt)" = 0.2.0
+    check "0.2.0 has no history directory" missing /var/lib/afk-bt
+  fi
+  apt-get install -qy --install-recommends "$DEB" > /tmp/install.log 2>&1 || { cat /tmp/install.log; exit 1; }
+  check "the package warns about the local install" grep -q "takes precedence" /tmp/install.log
+  check "updating creates the history directory" test "$(stat -c '%U:%G %a' /var/lib/afk-bt)" = 'root:sudo 2750'
+else
+  apt-get install -qy --no-install-recommends systemd bluez libnotify-bin pkexec python3 sudo > /tmp/deps.log 2>&1 ||
+    { cat /tmp/deps.log; exit 1; }
+  groupdel sudo
+  if getent group wheel > /dev/null; then groupdel wheel; fi
+  apt-get install -qy --no-install-recommends "$DEB" > /tmp/install.log 2>&1 ||
+    { cat /tmp/install.log; exit 1; }
+  check "without sudo or wheel only root has access" \
+    test "$(stat -c '%U:%G %a' /var/lib/afk-bt)" = 'root:root 700'
+  groupadd --system sudo
+fi
+for file in sbin/afk-bt bin/afk share/afk-bt/setup lib/systemd/system/afk-bt.service \
+    lib/systemd/user/afk-bt-notify.service share/applications/afk-bt.desktop \
+    share/polkit-1/rules.d/50-afk-bt.rules share/afk-bt/afk-bt.conf.example \
+    share/afk-bt/bluetooth.sh share/afk-bt/settings.sh share/afk-bt/set-config \
+    share/afk-bt/history.py share/afk-bt/history.sh share/afk-bt/notice.py share/afk-bt/version \
+    share/afk-bt/update.py lib/systemd/user/afk-bt-update.service lib/systemd/user/afk-bt-update.timer; do
+  check "/usr/$file" test -f "/usr/$file"
+done
+for locale in en es; do
+  check "the package includes $locale.json" test -f "/usr/share/afk-bt/locales/$locale.json"
+done
+for file in history.{py,sh} menu/{__main__,locales,model,screen,state,view}.py logo/{README.md,logo.sh,logo.txt} /src/share/afk-bt/locales/*.json; do
+  file=${file#/src/share/afk-bt/}
+  check "the package carries $file" cmp "/src/share/afk-bt/$file" "/usr/share/afk-bt/$file"
+  check "$file is owned by root" test "$(stat -c '%u:%g' "/usr/share/afk-bt/$file")" = 0:0
+done
+check "nothing outside /usr" test -z "$(dpkg -L afk-bt | grep -vE '^/(\.|usr(/.*)?)$')"
+check "units are valid" systemd-analyze verify /usr/lib/systemd/system/afk-bt.service
+check "history is the optional writable path" grep -qx 'ReadWritePaths=-/var/lib/afk-bt' /usr/lib/systemd/system/afk-bt.service
+check "the notifier is enabled for desktop sessions" \
+  test -L /etc/systemd/user/graphical-session.target.wants/afk-bt-notify.service
+check "the daily query is enabled for every user" \
+  test -L /etc/systemd/user/timers.target.wants/afk-bt-update.timer
+
+# Fake the Bluetooth queries and the systemctl operations that need a running systemd.
+cat > /usr/local/bin/systemctl <<'FAKE'
+#!/bin/bash
+case "$1" in
+  # The checks create /run/systemd/system, and there is no manager to reload.
+  enable|disable) SYSTEMD_OFFLINE=1 exec /usr/bin/systemctl "$@" ;;
+  start|restart|try-restart|stop)
+    [ "${2:-}" = afk-bt.service ] || exit 0
+    if [ -e /tmp/maintainer-service-actions ]; then
+      echo "$*" >> /tmp/maintainer-service-actions
+    fi
+    if [ "$1" = try-restart ]; then
+      [ ! -e /tmp/fail-restart ] || exit 1
+      [ -e /tmp/afk-bt-runtime/active ] || exit 0
+    fi
+    rm -f /tmp/afk-bt-runtime/{failed,state,version,settings,lock}
+    if [ "$1" = stop ]; then rm -f /tmp/afk-bt-runtime/active
+    else touch /tmp/afk-bt-runtime/active; fi ;;
+  is-active) [ -e /tmp/afk-bt-runtime/active ] || exit 3 ;;
+  is-failed) [ -e /tmp/afk-bt-runtime/failed ] ;;
+  show)
+    case "$3" in
+      ActiveState,SubState)
+        if [ -e /tmp/afk-bt-runtime/active ]; then printf 'ActiveState=active\nSubState=running\n'
+        else printf 'ActiveState=inactive\nSubState=dead\n'; fi ;;
+    esac ;;
+esac
+FAKE
+cat > /usr/local/bin/l2ping <<'FAKE'
+#!/bin/bash
+echo "Ping: ${*: -1} from 02:00:00:00:00:02 (data size 44) ..."
+echo "44 bytes from ${*: -1} id 0 time 5.81ms"
+echo "3 sent, 1 received, 66% loss"
+FAKE
+printf '#!/bin/bash\necho "Powered: yes"\n' > /usr/local/bin/bluetoothctl
+printf '#!/bin/bash\nexit 1\n' > /usr/local/bin/loginctl
+chmod 755 /usr/local/bin/{systemctl,l2ping,bluetoothctl,loginctl}
+mkdir -p /tmp/afk-bt-bluetooth/hci0
+install -d -m 777 /tmp/afk-bt-runtime
+useradd -m -G sudo tester
+useradd -m visitor
+echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/tester
+as_tester() { runuser -u tester -- env HOME=/home/tester AFK_SYS_DIR=/tmp/afk-bt-bluetooth "$@"; }
+expect_status() {
+  local expected=$1 status=0
+  shift
+  "$@" || status=$?
+  [ "$status" -eq "$expected" ]
+}
+terminal_afk() (
+  terminal_files=$(mktemp -d)
+  trap 'rm -rf -- "$terminal_files"' EXIT
+  mkfifo "$terminal_files/input" "$terminal_files/output"
+  exec 3<>"$terminal_files/input"
+  as_tester env TERM=xterm-256color LC_ALL=C.UTF-8 timeout 30 \
+    script --quiet --return --command 'stty rows 24 cols 80; exec /usr/bin/afk' /dev/null \
+    <&3 3<&- >"$terminal_files/output" 2>&1 &
+  terminal_pid=$!
+  local seen="" character
+  while IFS= read -r -N1 character; do
+    printf '%s' "$character"
+    if [[ $seen != done ]]; then
+      seen+=$character
+      if (( ${#seen} > 10 )); then seen=${seen: -10}; fi
+      if [[ $seen == *"[Q]" ]]; then printf 'q' >&3; seen=done; fi
+    fi
+  done < "$terminal_files/output"
+  wait "$terminal_pid"
+)
+
+if [ "$mode" = without-recommends ]; then
+  check "the menu library is absent" /usr/bin/python3 -I -c \
+    'import importlib.util; assert importlib.util.find_spec("prompt_toolkit") is None'
+  check "a clean install asks for setup" grep -q "choose the phone" /tmp/install.log
+  check "status asks for setup" grep -q "NOT CONFIGURED" <(as_tester afk status)
+  as_tester /usr/bin/afk setup --no-shortcut --mac "$MAC"
+  check "a clean setup writes the phone" grep -qx "BT_MAC=$MAC" /etc/default/afk-bt
+  rm /tmp/afk-bt-runtime/active
+  check "on works without the menu library" as_tester /usr/bin/afk on
+  check "status works without the menu library" grep -q '^WAITING' <(as_tester /usr/bin/afk status)
+  check "stats works without the menu library" grep -q 'History is empty' <(as_tester /usr/bin/afk stats)
+  check "language works without the menu library" as_tester /usr/bin/afk language es
+  terminal_afk > /tmp/fallback.log 2>&1 || { cat /tmp/fallback.log; exit 1; }
+  check "the minimal installation shows the menu hint" grep -q "install python3-prompt-toolkit" /tmp/fallback.log
+  check "the minimal installation shows the state and help" grep -q "Usage: afk" /tmp/fallback.log
+  echo "All package checks passed without recommended packages"
+  exit
+fi
+
+# There is no systemd process in this container. Run the updated unit's executable
+# with fake Bluetooth to check the first service start after the upgrade.
+AFK_SYS_DIR=/tmp/afk-bt-bluetooth AFK_RUN_DIR=/tmp/afk-bt-runtime \
+  timeout --preserve-status -k 2 20 /usr/sbin/afk-bt > /tmp/history-service.log 2>&1 &
+history_pid=$!
+history=/var/lib/afk-bt/history
+until grep -qE '^[0-9]+ armed$' "$history" 2>/dev/null; do
+  if ! kill -0 "$history_pid" 2>/dev/null; then
+    wait "$history_pid" || true
+    cat /tmp/history-service.log
+    exit 1
+  fi
+  sleep 0.1
+done
+kill -TERM "$history_pid"
+check "the upgraded service exits successfully on TERM" wait "$history_pid"
+check "the service publishes its version" cmp /usr/share/afk-bt/version /tmp/afk-bt-runtime/version
+check "the upgraded service records history before setup" grep -qE '^[0-9]+ armed$' "$history"
+check "the history has the directory's group" test "$(stat -c '%U:%G %a' "$history")" = 'root:sudo 640'
+check "a sudo member can read the file" as_tester cat "$history"
+check "a sudo member can read stats" as_tester /usr/bin/afk stats --json
+check "a sudo member cannot write history directly" as_tester test ! -w "$history"
+check "a visitor cannot read history directly" expect_status 1 runuser -u visitor -- cat "$history"
+check "a visitor cannot read stats" expect_status 1 runuser -u visitor -- /usr/bin/afk stats
+cp "$history" /tmp/history-before-setup
+
+status=0
+as_tester /usr/bin/afk update --yes > /tmp/two-copies.log || status=$?
+check "update refuses two copies" test "$status" -eq 1
+check "update names two copies" grep -q "two copies" /tmp/two-copies.log
+
+as_tester /usr/bin/afk setup --no-shortcut
+check "setup keeps history from the upgraded service" cmp "$history" /tmp/history-before-setup
+check "the local unit is gone" missing /usr/local/lib/systemd/system/afk-bt.service
+check "the local service is gone" missing /usr/local/sbin/afk-bt
+check "the local Bluetooth helper is gone" missing /usr/local/share/afk-bt/bluetooth.sh
+check "the local settings table is gone" missing /usr/local/share/afk-bt/settings.sh
+check "the local settings helper is gone" missing /usr/local/share/afk-bt/set-config
+check "the local history writer is gone" missing /usr/local/share/afk-bt/history.sh
+check "the local history reader is gone" missing /usr/local/share/afk-bt/history.py
+for directory in menu locales logo; do
+  check "the local $directory is gone" missing "/usr/local/share/afk-bt/$directory"
+done
+check "the local polkit rule is gone" missing /etc/polkit-1/rules.d/50-afk-bt.rules
+check "the packaged unit is enabled" test \
+  "$(readlink /etc/systemd/system/multi-user.target.wants/afk-bt.service)" = /usr/lib/systemd/system/afk-bt.service
+check "the settings are kept" grep -q FAILURES=4 /etc/default/afk-bt
+install -m 644 "$DEB" /tmp/same.deb
+if [ -f "$PREVIOUS" ]; then
+  install -m 644 "$PREVIOUS" /tmp/older.deb
+  check "update refuses an older package" expect_status 1 as_tester /usr/bin/afk update --yes /tmp/older.deb 2> /tmp/older.log
+  check "update says how to install an old version by hand" \
+    grep -q "sudo apt install --allow-downgrades /tmp/older.deb" /tmp/older.log
+  check "an old version is refused with --allow-downgrade too" expect_status 1 \
+    as_tester /usr/bin/afk update --yes --allow-downgrade /tmp/older.deb 2> /dev/null
+fi
+check "update refuses the same version" expect_status 1 as_tester /usr/bin/afk update --yes /tmp/same.deb 2> /tmp/same.log
+check "update reads the version of a real package" grep -q "already installed" /tmp/same.log
+
+# The real apt with a file: no download, no recommended packages.
+version=$(dpkg-query -W -f='${Version}' afk-bt)
+repack() {  # repack FILE [DEPENDENCY]
+  rm -rf /tmp/repack
+  dpkg-deb -R "$DEB" /tmp/repack
+  sed -i 's/^Version: .*/Version: 99.0.0/' /tmp/repack/DEBIAN/control
+  if [ -n "${2:-}" ]; then sed -i "s/^Depends: /&$2, /" /tmp/repack/DEBIAN/control; fi
+  echo 99.0.0 > /tmp/repack/usr/share/afk-bt/version
+  dpkg-deb --root-owner-group -b /tmp/repack "$1" > /dev/null
+  chmod 644 "$1"
+}
+not_installed() { ! dpkg-query -W -f='${Status}' "$1" 2> /dev/null | grep -q '^install ok installed$'; }
+rm -f /var/cache/apt/archives/hello_*.deb
+check "the missing dependency is available to download" apt-cache show hello > /dev/null
+repack /tmp/dependency.deb hello
+check "update does not download a missing dependency" expect_status 1 \
+  as_tester /usr/bin/afk update --yes /tmp/dependency.deb 2> /tmp/dependency.log
+check "update explains the missing dependency" grep -q "sudo apt install /tmp/dependency.deb" /tmp/dependency.log
+check "the dependency was not installed" not_installed hello
+check "the version did not change" test "$(dpkg-query -W -f='${Version}' afk-bt)" = "$version"
+# With the lock off, update does not wait for a phone.
+was_active=no
+if [ -e /tmp/afk-bt-runtime/active ]; then was_active=yes; rm /tmp/afk-bt-runtime/active; fi
+repack /tmp/newer.deb
+as_tester /usr/bin/afk update --yes /tmp/newer.deb > /tmp/newer.log 2>&1 || { cat /tmp/newer.log; exit 1; }
+check "update installs a file without downloading" test "$(dpkg-query -W -f='${Version}' afk-bt)" = 99.0.0
+check "update keeps the lock off" grep -q "The lock was off and stays off" /tmp/newer.log
+check "the service remains off after the file update" missing /tmp/afk-bt-runtime/active
+dpkg -i "$DEB" > /tmp/restore.log 2>&1 || { cat /tmp/restore.log; exit 1; }
+if [ "$was_active" = yes ]; then touch /tmp/afk-bt-runtime/active; fi
+rm -rf /tmp/repack /tmp/newer.deb /tmp/dependency.deb
+check "the daily query is off by default" as_tester /usr/bin/afk update --scheduled
+check "the daily query left no result" missing /home/tester/.cache/afk-bt/update.json
+terminal_afk > /tmp/panel.log 2>&1 || { cat /tmp/panel.log; exit 1; }
+check "the recommended library is importable" /usr/bin/python3 -I -c 'import prompt_toolkit'
+check "the recommended library enables the full-screen menu" grep -Fq $'\033[?1049h' /tmp/panel.log
+check "the menu shows Activity" grep -q 'Activity' /tmp/panel.log
+
+# The system bus and polkit run without a systemd session or an authentication agent.
+mkdir -p /run/dbus
+bus_pid=$(dbus-daemon --system --fork --print-pid)
+polkit_pid=
+trap 'if [ -n "$polkit_pid" ]; then kill "$polkit_pid" 2>/dev/null || true; wait "$polkit_pid" || true; fi
+      kill "$bus_pid" 2>/dev/null || true' EXIT
+polkitd=$(dpkg -L polkitd | sed -n '\|^/usr/lib.*/polkitd$|p')
+check "the polkit daemon is executable" test -x "$polkitd"
+"$polkitd" > /tmp/polkit.log 2>&1 &
+polkit_pid=$!
+polkit_ready() {
+  dbus-send --system --print-reply --reply-timeout=1000 --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+    org.freedesktop.DBus.NameHasOwner string:org.freedesktop.PolicyKit1 | grep -q 'boolean true'
+}
+for _ in {1..100}; do
+  if polkit_ready; then break; fi
+  sleep 0.1
+done
+check "polkit is on the system bus" polkit_ready
+check "a sudo member changes several settings without a password" \
+  as_tester /usr/bin/afk config set FAILURES 5 WARN_AFTER 600
+check "pkexec saved the override" grep -qx FAILURES=5 /etc/afk-bt/settings
+check "pkexec saved the other override" grep -qx WARN_AFTER=600 /etc/afk-bt/settings
+check "pkexec kept the original configuration" grep -qx FAILURES=4 /etc/default/afk-bt
+check "the settings are root-owned and readable" test "$(stat -c '%u:%g %a' /etc/afk-bt/settings)" = "0:0 644"
+check "the lock is private to root" test "$(stat -c '%u:%g %a' /etc/afk-bt/settings.lock)" = "0:0 600"
+check "the settings helper is owned by root" test "$(stat -c '%u:%g' /usr/share/afk-bt/set-config)" = 0:0
+
+helper=/usr/share/afk-bt/set-config
+cp /etc/afk-bt/settings /tmp/settings-before-refusal
+check "a user outside sudo and wheel gets no passwordless permission" expect_status 127 \
+  runuser -u visitor -- /usr/bin/afk config set FAILURES 6 WARN_AFTER 900
+check "the visitor changed neither setting" cmp /etc/afk-bt/settings /tmp/settings-before-refusal
+install -D -m 755 "$helper" /usr/local/share/afk-bt/set-config
+install -m 644 /usr/share/afk-bt/settings.sh /usr/local/share/afk-bt/settings.sh
+check "the other copy is refused even for a sudo member" expect_status 127 \
+  as_tester pkexec --disable-internal-agent /usr/local/share/afk-bt/set-config FAILURES 6
+rm /usr/local/share/afk-bt/{set-config,settings.sh}
+check "the privileged script refuses an invalid value" expect_status 2 \
+  as_tester pkexec --disable-internal-agent "$helper" WARN_AFTER 900 FAILURES 9999
+check "the helper changed neither setting" cmp /etc/afk-bt/settings /tmp/settings-before-refusal
+check "the refused calls kept the override" grep -qx FAILURES=5 /etc/afk-bt/settings
+check "another user cannot open the lock to hold it" expect_status 1 \
+  runuser -u visitor -- bash -ec 'exec 9</etc/afk-bt/settings.lock; flock -n 9'
+check "the administrator can still change settings" \
+  as_tester env AFK_ROOT=/tmp/caller-root pkexec --disable-internal-agent "$helper" INTERVAL 7
+check "pkexec used the installed path" grep -qx INTERVAL=7 /etc/afk-bt/settings
+check "pkexec ignored the caller's root" missing /tmp/caller-root
+check "a sudo member changes history retention without a password" \
+  as_tester /usr/bin/afk config set HISTORY_DAYS 30
+check "pkexec saved history retention" grep -qx HISTORY_DAYS=30 /etc/afk-bt/settings
+
+cat > /usr/local/bin/deb-systemd-invoke <<'FAKE'
+#!/bin/bash
+if [ "$*" = "--user restart afk-bt-notify.service" ]; then
+  echo "$*" >> /tmp/notifier-restarts
+  exit 1
+fi
+case "$1" in start|restart|try-restart|stop) exec systemctl "$@" ;; esac
+exec /usr/bin/deb-systemd-invoke "$@"
+FAKE
+chmod 755 /usr/local/bin/deb-systemd-invoke
+as_tester mkdir -p /home/tester/.config/afk-bt/locales
+user_locale=/home/tester/.config/afk-bt/locales/pt.json
+as_tester bash -c 'echo '"'"'{"language":"Test language","texts":{}}'"'"' > "$1"' locale "$user_locale"
+cp "$user_locale" /tmp/user-locale
+# Include the fakes in the PATH apt gives to dpkg maintainer scripts.
+reinstall() {
+  apt-get -o DPkg::Path=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    install -qy --reinstall "$DEB" > /tmp/reinstall.log 2>&1 || { cat /tmp/reinstall.log; exit 1; }
+}
+root_service_untouched() {
+  ! grep -Eq '^(start|stop|restart|try-restart) afk-bt.service$' /tmp/maintainer-service-actions
+}
+mkdir -p /run/systemd/system
+: > /tmp/maintainer-service-actions
+touch /tmp/afk-bt-runtime/active
+cp /usr/share/afk-bt/version /tmp/afk-bt-runtime/version
+echo 'present 4 5' > /tmp/afk-bt-runtime/state
+reinstall
+check "an unchanged unit gets one try-restart" test \
+  "$(grep -Fxc 'try-restart afk-bt.service' /tmp/maintainer-service-actions)" = 1
+check "the restarted service is active" test -f /tmp/afk-bt-runtime/active
+check "the restarted service loses the previous running version" missing /tmp/afk-bt-runtime/version
+check "the restarted service loses the previous armed state" missing /tmp/afk-bt-runtime/state
+check "reinstalling attempts to restart the running notifier" \
+  grep -qx -- "--user restart afk-bt-notify.service" /tmp/notifier-restarts
+
+: > /tmp/maintainer-service-actions
+touch /tmp/fail-restart
+cp /usr/share/afk-bt/version /tmp/afk-bt-runtime/version
+sh /var/lib/dpkg/info/afk-bt.postinst configure 0.2.0 2> /tmp/postinst-errors
+rm /tmp/fail-restart
+check "an older version requests one restart of the running service" test \
+  "$(grep -Fxc 'try-restart afk-bt.service' /tmp/maintainer-service-actions)" = 1
+check "a failed restart is reported on stderr" grep -Fq 'could not restart afk-bt.service' /tmp/postinst-errors
+check "the failed restart left the old process active" test -f /tmp/afk-bt-runtime/active
+check "the failed restart left the old running version" test -f /tmp/afk-bt-runtime/version
+: > /tmp/maintainer-service-actions
+reinstall
+check "reinstall retries the restart" test \
+  "$(grep -Fxc 'try-restart afk-bt.service' /tmp/maintainer-service-actions)" = 1
+check "reinstall clears the old running version" missing /tmp/afk-bt-runtime/version
+
+rm /tmp/afk-bt-runtime/active
+touch /run/afk-bt-installed
+: > /tmp/maintainer-service-actions
+reinstall
+check "upgrade discards an old installation mark" missing /run/afk-bt-installed
+check "a stopped service stays off" missing /tmp/afk-bt-runtime/active
+check "upgrade requests no action for a stopped service" root_service_untouched
+check "a stopped service is still enabled for the next boot" test \
+  -L /etc/systemd/system/multi-user.target.wants/afk-bt.service
+
+touch /tmp/afk-bt-runtime/failed
+: > /tmp/maintainer-service-actions
+reinstall
+check "an update restarts a failed service" test \
+  "$(grep -Fxc 'restart afk-bt.service' /tmp/maintainer-service-actions)" = 1
+check "the failed service becomes active" test -f /tmp/afk-bt-runtime/active
+check "the failed state clears after restart" missing /tmp/afk-bt-runtime/failed
+
+sh /var/lib/dpkg/info/afk-bt.preinst install
+check "preinst marks an installation" test -f /run/afk-bt-installed
+sh /var/lib/dpkg/info/afk-bt.postrm abort-install
+check "aborting an installation clears its mark" missing /run/afk-bt-installed
+
+remove_package() {
+  : > /tmp/maintainer-service-actions
+  apt-get -o DPkg::Path=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin remove -qy afk-bt > /tmp/remove.log 2>&1 ||
+    { cat /tmp/remove.log; exit 1; }
+}
+remove_package
+check "removing the only package stops its service" missing /tmp/afk-bt-runtime/active
+check "removing the packaged service requests one stop" test \
+  "$(grep -Fxc 'stop afk-bt.service' /tmp/maintainer-service-actions)" = 1
+: > /tmp/maintainer-service-actions
+reinstall
+check "installing again with a configuration starts the service" test \
+  "$(grep -Fxc 'start afk-bt.service' /tmp/maintainer-service-actions)" = 1
+check "the reinstalled service is active" test -f /tmp/afk-bt-runtime/active
+check "the installation mark is removed" missing /run/afk-bt-installed
+
+local_unit=/usr/local/lib/systemd/system/afk-bt.service
+enabled_unit=/etc/systemd/system/multi-user.target.wants/afk-bt.service
+mkdir -p "${local_unit%/*}"
+sed 's#@PREFIX@#/usr/local#g' /src/systemd/afk-bt.service.in > "$local_unit"
+ln -sf "$local_unit" "$enabled_unit"
+echo 'present 4 5' > /tmp/afk-bt-runtime/state
+cp /usr/share/afk-bt/version /tmp/afk-bt-runtime/version
+: > /tmp/maintainer-service-actions
+reinstall
+check "package upgrade requests no action for the running local service" root_service_untouched
+remove_package
+check "removing the package leaves a running local copy on" test -f /tmp/afk-bt-runtime/active
+check "removal requests no action for the running local service" root_service_untouched
+check "the local service stays armed with its missed checks" grep -qx 'present 4 5' /tmp/afk-bt-runtime/state
+check "the local running version survives removal" cmp /src/share/afk-bt/version /tmp/afk-bt-runtime/version
+as_tester /src/bin/afk setup --no-shortcut
+check "setup after removing the conflicting package leaves protection on" test -f /tmp/afk-bt-runtime/active
+/usr/local/bin/systemctl stop afk-bt.service  # the fake: bash may remember the real one
+: > /tmp/maintainer-service-actions
+reinstall
+check "reinstalling beside the stopped local service leaves it off" missing /tmp/afk-bt-runtime/active
+check "reinstall requests no action for the stopped local service" root_service_untouched
+remove_package
+check "removing the package leaves a stopped local copy off" missing /tmp/afk-bt-runtime/active
+check "removal requests no action for the stopped local service" root_service_untouched
+apt-get purge -qy afk-bt > /tmp/local-purge.log 2>&1 || { cat /tmp/local-purge.log; exit 1; }
+check "purge explains why it keeps local data" grep -q 'Keeping .* for the copy in /usr/local' /tmp/local-purge.log
+check "purge keeps the local configuration" grep -qx FAILURES=4 /etc/default/afk-bt
+check "purge keeps the local override" grep -qx FAILURES=5 /etc/afk-bt/settings
+check "purge keeps the local history" cmp "$history" /tmp/history-before-setup
+check "purge leaves the local service enabled" test "$(readlink "$enabled_unit")" = "$local_unit"
+check "purge leaves the stopped local service off" missing /tmp/afk-bt-runtime/active
+as_tester /usr/local/bin/afk setup --remove
+reinstall
+check "reinstalling keeps the configuration" grep -qx FAILURES=4 /etc/default/afk-bt
+check "reinstalling keeps the override" grep -qx FAILURES=5 /etc/afk-bt/settings
+check "reinstalling keeps history" cmp "$history" /tmp/history-before-setup
+check "reinstalling keeps user languages" cmp "$user_locale" /tmp/user-locale
+remove_package
+rmdir /run/systemd/system
+rm /usr/local/bin/deb-systemd-invoke
+check "remove deletes the unit" missing /usr/lib/systemd/system/afk-bt.service
+check "remove deletes the Bluetooth helper" missing /usr/share/afk-bt/bluetooth.sh
+check "remove deletes the settings helper" missing /usr/share/afk-bt/set-config
+check "remove deletes the update command" missing /usr/share/afk-bt/update.py
+check "remove deletes the daily service" missing /usr/lib/systemd/user/afk-bt-update.service
+check "remove deletes the daily timer" missing /usr/lib/systemd/user/afk-bt-update.timer
+check "remove deletes the settings table" missing /usr/share/afk-bt/settings.sh
+for directory in menu locales logo; do
+  check "remove deletes $directory" missing "/usr/share/afk-bt/$directory"
+done
+check "remove deletes the polkit rule" missing /usr/share/polkit-1/rules.d/50-afk-bt.rules
+check "remove keeps the configuration" test -e /etc/default/afk-bt
+check "remove keeps the override" grep -qx FAILURES=5 /etc/afk-bt/settings
+check "remove keeps the history" cmp "$history" /tmp/history-before-setup
+check "remove keeps user languages" cmp "$user_locale" /tmp/user-locale
+check "remove keeps the history permissions" test "$(stat -c '%U:%G %a' /var/lib/afk-bt)" = 'root:sudo 2750'
+apt-get purge -qy afk-bt > /dev/null 2>&1
+check "purge deletes the configuration" missing /etc/default/afk-bt
+check "purge deletes the settings directory" missing /etc/afk-bt
+check "purge deletes the history directory" missing /var/lib/afk-bt
+check "purge keeps user languages" cmp "$user_locale" /tmp/user-locale
+check "purge leaves no enabled unit" missing /etc/systemd/system/multi-user.target.wants/afk-bt.service
+check "purge leaves no enabled timer" missing /etc/systemd/user/timers.target.wants/afk-bt-update.timer
+
+apt-get install -qy "$DEB" > /tmp/install.log 2>&1
+check "a clean install asks for setup" grep -q "choose the phone" /tmp/install.log
+check "status asks for setup" grep -q "NOT CONFIGURED" <(as_tester afk status)
+as_tester /usr/bin/afk setup --no-shortcut --mac "$MAC"
+check "a clean setup writes the phone" grep -qx "BT_MAC=$MAC" /etc/default/afk-bt
+
+# Packaged agent skill, afk skill subcommands and uninstall notes.
+check "package carries skill.py and SKILL.md byte-identical" bash -ec \
+  'cmp /src/share/afk-bt/skill.py /usr/share/afk-bt/skill.py
+   cmp /src/share/afk-bt/skill/afk-bt/SKILL.md /usr/share/afk-bt/skill/afk-bt/SKILL.md'
+check "skill files are root-owned" test \
+  "$(stat -c '%u:%g' /usr/share/afk-bt/skill.py /usr/share/afk-bt/skill/afk-bt/SKILL.md)" = $'0:0\n0:0'
+skill_state_of() {
+  as_tester /usr/bin/afk skill status --json | python3 -c \
+    'import json, sys; print(json.load(sys.stdin)[sys.argv[1]]["state"])' "$1"
+}
+check "skill starts absent" test "$(skill_state_of claude)" = absent
+as_tester mkdir -p /home/tester/.claude /home/tester/.codex
+check "default skill install targets the agents present" as_tester /usr/bin/afk skill install
+check "skill installed for claude" test -f /home/tester/.claude/skills/afk-bt/SKILL.md
+check "skill installed in the shared folder for codex" test -f /home/tester/.agents/skills/afk-bt/SKILL.md
+check "skill not installed for absent agent" missing /home/tester/.kimi-code/skills/afk-bt
+check "skill status reports current" test "$(skill_state_of claude)" = current
+as_tester bash -c 'echo edited >> /home/tester/.claude/skills/afk-bt/SKILL.md'
+check "edited skill reads as modified" test "$(skill_state_of claude)" = modified
+check "modified skill install without --force is refused" expect_status 1 \
+  as_tester /usr/bin/afk skill install --agent claude
+check "modified skill remove without --force is refused" expect_status 1 \
+  as_tester /usr/bin/afk skill remove --agent claude
+check "modified skill install with --force works" \
+  as_tester /usr/bin/afk skill install --agent claude --force
+check "setup --remove explains how to remove the skill" \
+  grep -q "afk skill remove" <(as_tester /usr/bin/afk setup --remove)
+check "setup --remove keeps the installed skill" \
+  cmp /usr/share/afk-bt/skill/afk-bt/SKILL.md /home/tester/.claude/skills/afk-bt/SKILL.md
+check "skill remove removes the skill" as_tester /usr/bin/afk skill remove --agent all
+check "all skill folders removed" bash -ec \
+  '[ ! -e /home/tester/.claude/skills/afk-bt ] && [ ! -e /home/tester/.agents/skills/afk-bt ]'
+echo "All package checks passed with recommended packages"
+CONTAINER
+}
+
+run_checks with-recommends
+run_checks without-recommends

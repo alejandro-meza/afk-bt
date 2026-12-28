@@ -1,0 +1,64 @@
+#!/bin/bash
+# Change settings as root. The polkit rule allows only the installed copy.
+set -euo pipefail
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH LC_ALL=C
+ROOT=
+# pkexec supplies PKEXEC_UID and discards the caller's environment.
+if [[ ! -v PKEXEC_UID && -n ${AFK_ROOT:-} ]]; then
+  ROOT=$AFK_ROOT
+  PATH=$ROOT/usr/local/bin:$PATH
+fi
+umask 077
+SETTINGS_DIR=$ROOT/etc/afk-bt
+SELF=$(readlink -f "$0")
+LOAD_DEFAULTS=no
+# shellcheck source=share/afk-bt/settings.sh
+. "${SELF%/*}/settings.sh"
+
+fail() { echo "$1" >&2; exit 1; }
+
+validate_setting_pairs set-config "$@"
+[ "$(id -u)" -eq 0 ] || fail "Run 'afk config set' to change settings."
+
+# Lock a separate inode so the lock survives replacing the settings file.
+install -d -m 755 -- "$SETTINGS_DIR"
+exec 9>>"$SETTINGS_DIR/settings.lock"
+flock -x -w 5 9 || fail "Timed out waiting for another settings change."
+
+declare -A overrides
+if read_settings "$SETTINGS_DIR/settings" overrides; then
+  :
+elif [ "$?" -eq 1 ]; then
+  fail "Could not read the settings file."
+fi
+declare -a results=()
+changed=no
+while (( $# )); do
+  name=$1 value=$2 old=${overrides[$1]:-}
+  if [[ $old == "$value" ]]; then
+    results+=(same)
+  else
+    results+=("changed${old:+ $old}")
+    overrides[$name]=$value
+    changed=yes
+  fi
+  shift 2
+done
+
+if [[ $changed == yes ]]; then
+  candidate=$(mktemp "$SETTINGS_DIR/settings.XXXXXX")
+  trap 'rm -f -- "$candidate"' EXIT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  for name in "${SETTINGS[@]}"; do
+    if [[ -v 'overrides[$name]' ]]; then
+      printf '%s=%s\n' "$name" "${overrides[$name]}"
+    fi
+  done > "$candidate"
+  chmod 644 "$candidate"
+  mv -fT -- "$candidate" "$SETTINGS_DIR/settings"
+fi
+printf '%s\n' "${results[@]}"

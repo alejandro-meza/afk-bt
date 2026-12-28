@@ -1,0 +1,11 @@
+[Unit]
+Description=Warn when afk-bt has not seen the phone
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=@PREFIX@/bin/afk watch
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,30 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Runs only on a public repository.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends dbus python3-gi python3-prompt-toolkit
+      - name: Check the scripts
+        # The same shellcheck as CONTRIBUTING.md: the one of Ubuntu 24.04 is older and reports other things.
+        run: >
+          pipx run --spec shellcheck-py shellcheck -x bin/* sbin/* share/afk-bt/setup share/afk-bt/set-config share/afk-bt/*.sh
+          share/afk-bt/logo/logo.sh scripts/* debian/preinst debian/postinst debian/prerm debian/postrm
+      - name: Run the tests
+        run: /usr/bin/python3 -B -m unittest discover -s tests

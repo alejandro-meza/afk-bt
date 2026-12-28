@@ -1,0 +1,20 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@ --buildsystem=none
+
+# Same templates that 'afk setup' installs under /usr/local.
+execute_after_dh_auto_build:
+	mkdir -p build/usr/lib/systemd/system build/usr/lib/systemd/user build/usr/share/applications build/usr/share/polkit-1/rules.d
+	sed 's#@PREFIX@#/usr#g' systemd/afk-bt.service.in > build/usr/lib/systemd/system/afk-bt.service
+	sed 's#@PREFIX@#/usr#g' systemd/afk-bt-notify.service.in > build/usr/lib/systemd/user/afk-bt-notify.service
+	sed 's#@PREFIX@#/usr#g' systemd/afk-bt-update.service.in > build/usr/lib/systemd/user/afk-bt-update.service
+	cp systemd/afk-bt-update.timer build/usr/lib/systemd/user/
+	sed 's#@PREFIX@#/usr#g' desktop/afk-bt.desktop.in > build/usr/share/applications/afk-bt.desktop
+	sed 's#@PREFIX@#/usr#g' polkit/50-afk-bt.rules.in > build/usr/share/polkit-1/rules.d/50-afk-bt.rules
+
+override_dh_auto_test:
+	python3 -B -m unittest discover -s tests
+
+override_dh_installsystemd:
+	dh_installsystemd --no-start --no-stop-on-upgrade

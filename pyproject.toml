@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "afk-bt"
+version = "0.4.0"
+description = "Lock your Linux session when your phone leaves Bluetooth range"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["prompt_toolkit>=3.0.28"]
+classifiers = [
+  "Operating System :: POSIX :: Linux",
+  # PyPI rejects this classifier: remove it only when publishing there.
+  "Private :: Do Not Upload",
+]
+
+[project.scripts]
+afk = "afk_bt:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/afk_bt"]
+
+[tool.hatch.build.targets.wheel.force-include]
+bin = "afk_bt/data/bin"
+desktop = "afk_bt/data/desktop"
+polkit = "afk_bt/data/polkit"
+sbin = "afk_bt/data/sbin"
+share = "afk_bt/data/share"
+systemd = "afk_bt/data/systemd"

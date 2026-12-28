@@ -1,0 +1,46 @@
+[Unit]
+Description=Lock the session when the phone moves away (Bluetooth)
+After=bluetooth.service
+Wants=bluetooth.service
+# Created by afk setup: until then there is no phone to watch.
+ConditionPathExists=/etc/default/afk-bt
+# Five quick uses of the shortcut must not leave the PC without the lock.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=@PREFIX@/sbin/afk-bt
+Restart=always
+RestartSec=10
+# A disk that does not respond must not hold back a restart.
+TimeoutStopSec=5
+# Invalid configuration: retrying cannot fix it.
+RestartPreventExitStatus=78
+RuntimeDirectory=afk-bt
+RuntimeDirectoryMode=0755
+
+# Do not add PrivateNetwork= or PrivateUsers=: l2ping needs the host's Bluetooth
+# sockets and CAP_NET_RAW in the initial user namespace.
+CapabilityBoundingSet=CAP_NET_RAW
+RestrictAddressFamilies=AF_UNIX AF_BLUETOOTH
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/afk-bt
+ProtectHome=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

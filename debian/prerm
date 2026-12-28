@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+
+# Replace debhelper's unconditional removal stop because the local unit shares the name.
+if [ "$1" = remove ] && [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ] &&
+   [ ! -e /usr/local/lib/systemd/system/afk-bt.service ]; then
+    deb-systemd-invoke stop afk-bt.service >/dev/null || true
+fi

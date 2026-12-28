@@ -1,0 +1,4 @@
+sbin/afk-bt usr/sbin
+bin/afk usr/bin
+share/afk-bt usr/share
+build/usr/* usr

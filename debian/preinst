@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = upgrade ] && [ -z "${DPKG_ROOT:-}" ]; then
+    rm -f /run/afk-bt-installed
+elif [ "$1" = install ] && [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+    # postinst cannot tell a new installation that found a configuration from an update.
+    touch /run/afk-bt-installed
+fi
+
+#DEBHELPER#

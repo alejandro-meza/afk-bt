@@ -1,0 +1,50 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    group=root mode=00700
+    if getent group sudo >/dev/null; then group=sudo mode=2750
+    elif getent group wheel >/dev/null; then group=wheel mode=2750; fi
+    install -d -o root -g "$group" -m "$mode" /var/lib/afk-bt
+    if [ -f /usr/local/lib/systemd/system/afk-bt.service ]; then
+        echo "afk-bt: the copy in /usr/local takes precedence over this package."
+        echo "afk-bt: run '/usr/bin/afk setup' as the desktop user to replace it."
+    elif [ ! -e /etc/default/afk-bt ]; then
+        echo "afk-bt: run 'afk setup' as the desktop user to choose the phone."
+    fi
+fi
+
+#DEBHELPER#
+
+if [ "$1" = configure ] && [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+    if [ ! -e /usr/local/lib/systemd/system/afk-bt.service ]; then
+        systemctl daemon-reload || true
+        if [ -e /run/afk-bt-installed ]; then
+            if [ -e /etc/default/afk-bt ]; then
+                deb-systemd-invoke start afk-bt.service || true
+            fi
+        elif [ -n "${2:-}" ]; then
+            action=
+            # "activating" is a service that systemd is about to start again after a failure.
+            if systemctl is-failed --quiet afk-bt.service ||
+               [ "$(systemctl show -p ActiveState --value afk-bt.service 2>/dev/null)" = activating ]; then
+                action=restart
+            elif systemctl is-active --quiet afk-bt.service; then
+                action=try-restart
+            fi
+            if [ -n "$action" ]; then
+                deb-systemd-invoke "$action" afk-bt.service || echo "afk-bt: could not restart afk-bt.service." >&2
+            fi
+        fi
+    fi
+    rm -f /run/afk-bt-installed
+fi
+
+if [ "$1" = configure ] && [ -n "${2:-}" ]; then
+    # Without the reload, the notifier restarts from the previous unit file.
+    deb-systemd-invoke --user daemon-reload || true
+    deb-systemd-invoke --user restart afk-bt-notify.service ||
+        echo "afk-bt: could not restart afk-bt-notify.service." >&2
+    deb-systemd-invoke --user restart afk-bt-update.timer ||
+        echo "afk-bt: could not restart afk-bt-update.timer." >&2
+fi

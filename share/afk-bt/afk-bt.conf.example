@@ -1,0 +1,18 @@
+# afk-bt configuration, installed as /etc/default/afk-bt.
+# Restart the service after editing: systemctl restart afk-bt
+# Values saved by afk config set in /etc/afk-bt/settings take priority.
+
+# Bluetooth address of the paired phone (bluetoothctl devices)
+BT_MAC=00:00:00:00:00:00
+# Seconds between pings
+INTERVAL=10
+# Consecutive failed pings before locking
+FAILURES=5
+# Count unavailable Bluetooth as a failed ping while armed (yes or no)
+LOCK_ON_BLUETOOTH_FAILURE=no
+# Seconds l2ping waits for an echo reply (it does not bound the connection attempt)
+TIMEOUT=3
+# Warn when the phone has not been seen this many seconds after starting (0 disables)
+WARN_AFTER=300
+# Days to keep ping and lock history (0 disables and deletes it)
+HISTORY_DAYS=7
