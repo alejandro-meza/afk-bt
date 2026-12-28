@@ -22,7 +22,7 @@ formas, no las dos.
 carpeta donde quedó:
 
 ```bash
-sudo apt install ./afk-bt_0.4.0_all.deb
+sudo apt install ./afk-bt_0.4.1_all.deb
 afk setup
 ```
 

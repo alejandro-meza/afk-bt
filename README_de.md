@@ -22,7 +22,7 @@ beiden Wege, nicht beide.
 und führe in dem Ordner, in dem sie liegt, Folgendes aus:
 
 ```bash
-sudo apt install ./afk-bt_0.4.0_all.deb
+sudo apt install ./afk-bt_0.4.1_all.deb
 afk setup
 ```
 

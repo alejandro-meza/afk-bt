@@ -1,3 +1,12 @@
+afk-bt (0.4.1) resolute; urgency=medium
+
+  * afk update gives apt a copy of the package that root made and compared
+    with the file that was checked, and keeps its own copies private.
+  * Shorten the README, add it in Spanish, Portuguese, German and French,
+    and move the details to docs.
+
+ -- Alejandro Meza <130723802+alejandro-meza@users.noreply.github.com>  Mon, 28 Dec 2026 05:24:18 -0300
+
 afk-bt (0.4.0) resolute; urgency=medium
 
   * First public release.

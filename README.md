@@ -21,7 +21,7 @@ Pair the phone with the PC first and keep it nearby. Then use one of these, not 
 directory where it is:
 
 ```bash
-sudo apt install ./afk-bt_0.4.0_all.deb
+sudo apt install ./afk-bt_0.4.1_all.deb
 afk setup
 ```
 
