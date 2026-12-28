@@ -1419,7 +1419,7 @@ class SettingsTableTest(ScriptTest):
             if not name.startswith("NOTIFY_") and name != "UPDATE_CHECK"
         })
         self.assertIn("take priority", (REPO / "share/afk-bt/afk-bt.conf.example").read_text())
-        readme = (REPO / "README.md").read_text()
+        readme = (REPO / "docs/configuration.md").read_text()
         documented = {
             name: (default.strip("\x60"), accepted)
             for name, default, accepted in re.findall(r"^\| \x60([A-Z_]+)\x60 \| (.+?) \| (.+?) \|", readme, re.M)
@@ -2568,7 +2568,8 @@ class MetadataTest(unittest.TestCase):
         debian = re.match(r"afk-bt \((.+)\)", (REPO / "debian/changelog").read_text())
         self.assertEqual(project[1], debian[1])
         self.assertEqual((REPO / "share/afk-bt/version").read_text(), project[1] + "\n")
-        self.assertIn(f"afk-bt_{project[1]}_all.deb", (REPO / "README.md").read_text())
+        for readme in ("README.md", "README_es.md"):
+            self.assertIn(f"afk-bt_{project[1]}_all.deb", (REPO / readme).read_text())
 
     def test_each_changelog_entry_is_dated_after_the_previous_one(self):
         changelog = (REPO / "debian/changelog").read_text()
@@ -2577,7 +2578,7 @@ class MetadataTest(unittest.TestCase):
         self.assertEqual(dates, sorted(set(dates), reverse=True))
 
     def test_readme_covers_removing_the_uv_tool_when_moving_to_the_package(self):
-        update = (REPO / "README.md").read_text().split("### Update\n")[1].split("\n## ", 1)[0]
+        update = (REPO / "docs/updating.md").read_text()
         self.assertIn("`uv tool uninstall afk-bt`", update)
         self.assertIn("`/usr/bin/afk setup`", update)
 
